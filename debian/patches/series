@@ -31,3 +31,6 @@ fix-linux-7.3-build.patch
 fix-sprintf-fw-path-overlap.patch
 fix-usb-aic8800dc-mcu-variant.patch
 fix-linux-7.4-build.patch
+fix-pcie-d80x2-build-and-device-table.patch
+fix-pcie-d80x2-amsdu-rx-crash-and-gfp-dma32.patch
+fix-pcie-d80x2-bt-init-and-usb-bt.patch
