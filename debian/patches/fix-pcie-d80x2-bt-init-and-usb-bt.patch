@@ -1,0 +1,166 @@
+Description: Fix PCIe aic8800d80x2 USB-BT firmware selection, reset/BT init sequence, and DMA log spam
+ - Select RWNX_8800D80X2_PCIE_FW_BT_NAME / RWNX_PCIE_FW_BT_NAME when
+   CONFIG_USB_BT is enabled during both initial probe (rwnx_platform.c) and
+   resume (aicwf_pcie.c), while leaving CONFIG_USB_BT=n as default in Makefile.
+ - Perform D80X2 pre-init reset, mailbox clear, and emb_shrm tail zeroing, plus
+   fw_init_done reset and 2 ms reset pulse delay in pcie_reset_firmware() so
+   both cold boot and hot-reload/resume succeed reliably.
+ - Write 0x40100020 = 0x3 (cache bypass) before uploading fw_patch on
+   PRODUCT_ID_AIC8800D80X2, reload BT patches unconditionally on D80X2, and
+   reset local bt_init_st before polling BT_INIT_DONE_BIT.
+ - Downgrade noisy per-1 KB "aic dma set" log in aicwf_pcie_api.c to LOGDEBUG.
+Author: JF3Env <10344865+JF3Env@users.noreply.github.com>
+Forwarded: not-needed
+Last-Update: 2026-12-05
+
+diff --git a/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/aicwf_bt_init.c b/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/aicwf_bt_init.c
+index fde1eb1..b713501 100644
+--- a/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/aicwf_bt_init.c
++++ b/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/aicwf_bt_init.c
+@@ -96,7 +96,8 @@ int aicwf_bt_init(struct rwnx_hw *rwnx_hw){
+     aicwf_pcie_tran(rwnx_hw->pcidev, (void *)BT_INIT_DONE_ADDR, &bt_init_st, 4, AIC_TRAN_EMB2DRV, 1);
+     AICWFDBG(LOGINFO, "bt init %x\n", bt_init_st);
+     
+-    if((bt_init_st & BT_INIT_DONE_BIT) == 0)
++    if ((bt_init_st & BT_INIT_DONE_BIT) == 0 ||
++        rwnx_hw->pcidev->chip_id == PRODUCT_ID_AIC8800D80X2)
+     {
+         struct aicbt_patch_table *head = NULL;
+         struct aicbt_patch_info_t patch_info = {
+@@ -136,6 +137,15 @@ int aicwf_bt_init(struct rwnx_hw *rwnx_hw){
+     		return -1;
+     	}
+ 
++        if (rwnx_hw->pcidev->chip_id == PRODUCT_ID_AIC8800D80X2) {
++            u32 cache_bypass_val = 0x3;
++            err = aicwf_pcie_tran(rwnx_hw->pcidev, (void *)0x40100020, &cache_bypass_val, 4, AIC_TRAN_DRV2EMB, 1);
++            if (err) {
++                AICWFDBG(LOGERROR, "%s cache bypass write fail: %d\n", __func__, err);
++                return -1;
++            }
++        }
++
+     	if(rwnx_plat_bin_fw_upload_2(rwnx_hw, patch_info.addr_patch, (char*)bt_patch_file->fw_patch)) {
+     		return -1;
+     	}
+@@ -150,6 +160,7 @@ int aicwf_bt_init(struct rwnx_hw *rwnx_hw){
+ 
+     #if 1
+         cnt = 0;
++        bt_init_st = 0;
+         time_ini = ktime_get_boottime();
+         while((bt_init_st & BT_INIT_DONE_BIT) == 0)
+         {
+diff --git a/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/aicwf_pcie.c b/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/aicwf_pcie.c
+index 4911adf..05691d0 100644
+--- a/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/aicwf_pcie.c
++++ b/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/aicwf_pcie.c
+@@ -378,6 +378,15 @@ static int aicwf_resume_access(void)
+ 		if(ret) {
+ 				LOG_ERROR("%s: pci set&tst fail\n", __func__);
+ 		}
++		writel(0xc0, rwnx_hw->pcidev->emb_sctl + 0x128);
++		writel(0x20, rwnx_hw->pcidev->emb_sctl + 0x128);
++		writel(0x07ff0000, rwnx_hw->pcidev->emb_mbox + 0x110);
++		writel(0x07ff0000, rwnx_hw->pcidev->emb_mbox + 0x108);
++		writel(0x0fff0000, rwnx_hw->pcidev->emb_mbox + 0x010);
++		writel(0x0fff0000, rwnx_hw->pcidev->emb_mbox + 0x008);
++		writel(0x0000003f, rwnx_hw->pcidev->emb_mbox + 0x210);
++		writel(0x0000003f, rwnx_hw->pcidev->emb_mbox + 0x208);
++		mdelay(2);
+ 	}
+ 
+ #ifdef CONFIG_USE_BT
+@@ -386,9 +395,17 @@ static int aicwf_resume_access(void)
+ #endif
+ 
+ 	if(g_rwnx_plat->pcidev->chip_id == PRODUCT_ID_AIC8800D80){
++		#ifdef CONFIG_USB_BT
++		ret = rwnx_plat_bin_fw_upload_2(rwnx_hw, fw_addr, RWNX_PCIE_FW_BT_NAME);
++		#else
+ 		ret = rwnx_plat_bin_fw_upload_2(rwnx_hw, fw_addr, RWNX_PCIE_FW_NAME);
++		#endif
+ 	}else if(g_rwnx_plat->pcidev->chip_id == PRODUCT_ID_AIC8800D80X2){
++		#ifdef CONFIG_USB_BT
++		ret = rwnx_plat_bin_fw_upload_2(rwnx_hw, fw_addr, RWNX_8800D80X2_PCIE_FW_BT_NAME);
++		#else
+ 		ret = rwnx_plat_bin_fw_upload_2(rwnx_hw, fw_addr, RWNX_8800D80X2_PCIE_FW_NAME);
++		#endif
+ 	}
+ 
+ 	if (ret) {
+diff --git a/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/aicwf_pcie_api.c b/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/aicwf_pcie_api.c
+index 65edeeb..6baa13b 100644
+--- a/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/aicwf_pcie_api.c
++++ b/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/aicwf_pcie_api.c
+@@ -158,7 +158,9 @@ int aicwf_pcie_dma(struct aic_pci_dev *adev, void *dst, void *src, u32 size, u8
+     u32 k, rd, root_off, lli_off;
+     u16 num=0, ctrl, lli_old, lli_tar;
+ 
+-    LOG_INFO("    aic dma set: %08llx -> %08llx, size = %x", (u64)src, (u64)dst, size);
++    if (aicwf_dbg_level & LOGDEBUG) {
++        printk("aicpcie:     aic dma set: %08llx -> %08llx, size = %x\n", (u64)src, (u64)dst, size);
++    }
+     adma = (struct aicdma *)(adev->emb_shrm + AIC_MAP_SHRM_DMA_OFF);
+ 
+     ctrl = 0x1F;    // count_en=1, count_no=F
+diff --git a/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/rwnx_platform.c b/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/rwnx_platform.c
+index b2a019f..e623410 100644
+--- a/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/rwnx_platform.c
++++ b/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/rwnx_platform.c
+@@ -1026,8 +1026,10 @@ int pcie_reset_firmware(struct rwnx_hw *rwnx_hw, u32 fw_addr)
+         reset_bit[0] = (0X01<<5);
+         clear_bit[0] = (0X01<<5);
+     } else {
++        *(volatile uint32_t *)&rwnx_hw->ipc_env->shared->fw_init_done = 0;
+         writel(fw_addr, rwnx_hw->pcidev->emb_sctl + 0x044);
+         writel((1<<5),  rwnx_hw->pcidev->emb_sctl + 0x128);
++        mdelay(2);
+         writel((1<<5),  rwnx_hw->pcidev->emb_sctl + 0x12c);
+     }
+ 
+@@ -4204,6 +4206,18 @@ int rwnx_platform_on(struct rwnx_hw *rwnx_hw, void *config)
+     }
+     #endif
+ 
++	if (chip_id == PRODUCT_ID_AIC8800D80X2) {
++		writel(0xc0, rwnx_hw->pcidev->emb_sctl + 0x128);
++		writel(0x20, rwnx_hw->pcidev->emb_sctl + 0x128);
++		writel(0x07ff0000, rwnx_hw->pcidev->emb_mbox + 0x110);
++		writel(0x07ff0000, rwnx_hw->pcidev->emb_mbox + 0x108);
++		writel(0x0fff0000, rwnx_hw->pcidev->emb_mbox + 0x010);
++		writel(0x0fff0000, rwnx_hw->pcidev->emb_mbox + 0x008);
++		writel(0x0000003f, rwnx_hw->pcidev->emb_mbox + 0x210);
++		writel(0x0000003f, rwnx_hw->pcidev->emb_mbox + 0x208);
++		mdelay(2);
++	}
++
+ 	#ifdef CONFIG_USE_BT
+     aicwf_bt_init(rwnx_hw);
+ 	#endif
+@@ -4221,7 +4235,11 @@ int rwnx_platform_on(struct rwnx_hw *rwnx_hw, void *config)
+             ret = rwnx_plat_bin_fw_upload_2(rwnx_hw,fw_addr, RWNX_PCIE_RF_FW_NAME);
+     } else if(chip_id == PRODUCT_ID_AIC8800D80X2) {
+         if (testmode == 0){
++            #ifdef CONFIG_USB_BT
++			ret = rwnx_plat_bin_fw_upload_2(rwnx_hw,fw_addr, RWNX_8800D80X2_PCIE_FW_BT_NAME);
++            #else
+ 			ret = rwnx_plat_bin_fw_upload_2(rwnx_hw,fw_addr, RWNX_8800D80X2_PCIE_FW_NAME);
++            #endif
+         }
+         else
+             ret = rwnx_plat_bin_fw_upload_2(rwnx_hw,fw_addr, RWNX_8800D80X2_PCIE_RF_FW_NAME);
+@@ -4231,8 +4249,12 @@ int rwnx_platform_on(struct rwnx_hw *rwnx_hw, void *config)
+ 
+ 	if(chip_id == PRODUCT_ID_AIC8800D80)
+ 		patch_config(rwnx_hw);
+-	else
++	else {
++		u32 shrm_off;
+ 		patch_config_d80x2(rwnx_hw);
++		for (shrm_off = sizeof(struct ipc_shared_env_tag); shrm_off < 0x57b8; shrm_off += 4)
++			writel(0, rwnx_hw->pcidev->emb_shrm + shrm_off);
++	}
+ 
+ 	if(pcie_reset_firmware(rwnx_hw, fw_addr))
+ 		return -1;

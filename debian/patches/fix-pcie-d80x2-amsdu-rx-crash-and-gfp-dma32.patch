@@ -1,0 +1,150 @@
+Description: Fix PCIe aic8800d80x2 A-MSDU RX sk_buff overflow panic, leaks, and GFP_DMA32 warnings
+ - Official AIC8800D80X2P PCIe firmware DMAs full RX A-MSDU frames (3-11 KB)
+   into a single contiguous buffer rather than splitting them across 2 KB
+   CONFIG_RX_SKBLIST chains, causing UBSAN out-of-bounds and GPF in
+   skb_release_data() on 5 GHz Wi-Fi 6 traffic.
+ - Disable CONFIG_RX_SKBLIST and CONFIG_RX_TASKLET, fix the comma-expression
+   typo in rwnx_mod_params.c, and allocate >= 12 KB contiguous RX sk_buffs.
+ - Sync full ipc_buf->size in rwnx_irqs.c and drop frames whose rx_len exceeds
+   skb_tailroom(skb) instead of overflowing skb_shared_info.
+ - Harden rwnx_rxdata_process_amsdu() and rwnx_rxdataind_aicwf() with strict
+   length checks and fix sk_buff leaks (parent skb and !rwnx_vif path).
+ - Drop GFP_DMA32 from __dev_alloc_skb() in rwnx_ipc_rxskb_alloc() to eliminate
+   Linux 6.8+ "Unexpected gfp: 0x4 (GFP_DMA32)" warnings on >8 KB allocations
+   (dma_map_single() + DMA_BIT_MASK(32) check already handle SWIOTLB).
+Author: JF3Env <10344865+JF3Env@users.noreply.github.com>
+Forwarded: not-needed
+Last-Update: 2026-12-05
+
+diff --git a/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/Makefile b/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/Makefile
+index 988f344..1473b6a 100644
+--- a/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/Makefile
++++ b/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/Makefile
+@@ -111,13 +111,13 @@ CONFIG_TEMP_CONTROL = n
+ CONFIG_DYNAMIC_PWR = n
+ CONFIG_POWER_LIMIT = n
+ CONFIG_FLASH_CALRES = n
+-CONFIG_RX_SKBLIST =y
++CONFIG_RX_SKBLIST =n
+ CONFIG_TX_THREAD = n
+ CONFIG_FOR_IPCAM = n
+ CONFIG_LOWPOWER = n
+ CONFIG_NO_FIRMWARE_RELOAD = n
+ CONFIG_RF_CALIB_LATER = n
+-CONFIG_RX_TASKLET = y
++CONFIG_RX_TASKLET = n
+ CONFIG_FWLOG_REDIR = n
+ CONFIG_DELAYED_BA = n
+ CONFIG_DYNAMIC_PERPWR = n
+diff --git a/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/rwnx_irqs.c b/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/rwnx_irqs.c
+index bfea1b3..e58dcc5 100644
+--- a/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/rwnx_irqs.c
++++ b/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/rwnx_irqs.c
+@@ -219,7 +219,7 @@ void rwnx_task(unsigned long data)
+                 #ifdef CONFIG_RX_SKBLIST
+                 dma_sync_single_for_cpu(&rwnx_hw->pcidev->pci_dev->dev, ipc_buf->dma_addr, 2048, DMA_FROM_DEVICE);
+                 #else
+-                dma_sync_single_for_cpu(&rwnx_hw->pcidev->pci_dev->dev, ipc_buf->dma_addr, 8192, DMA_FROM_DEVICE);
++                dma_sync_single_for_cpu(&rwnx_hw->pcidev->pci_dev->dev, ipc_buf->dma_addr, ipc_buf->size, DMA_FROM_DEVICE);
+                 #endif
+                 skb = (struct sk_buff *)ipc_buf->addr;
+ 
+@@ -261,8 +261,16 @@ void rwnx_task(unsigned long data)
+                 #endif
+                 spin_unlock_bh(&rwnx_hw->pcidev->rx_priv->rxqlock);
+                 #else
+-                skb_put(skb, ((skb->data[1]<<8) |skb->data[0] )+ 60);
+-                rwnx_rxdataind_aicwf(rwnx_hw, skb, (void *)rwnx_hw->pcidev->rx_priv);
++                {
++                    u32 rx_len = ((skb->data[1] << 8) | skb->data[0]) + 60;
++                    if (unlikely(rx_len > skb_tailroom(skb))) {
++                        AICWFDBG(LOGERROR, "rx_len %u > tailroom %u, dropping\n", rx_len, skb_tailroom(skb));
++                        dev_kfree_skb_any(skb);
++                    } else {
++                        skb_put(skb, rx_len);
++                        rwnx_rxdataind_aicwf(rwnx_hw, skb, (void *)rwnx_hw->pcidev->rx_priv);
++                    }
++                }
+                 #endif
+ 
+                 rwnx_hw->stats.last_rx = jiffies;
+diff --git a/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/rwnx_mod_params.c b/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/rwnx_mod_params.c
+index 378a6d4..0f1f32a 100644
+--- a/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/rwnx_mod_params.c
++++ b/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/rwnx_mod_params.c
+@@ -1804,7 +1804,7 @@ int rwnx_handle_dynparams(struct rwnx_hw *rwnx_hw, struct wiphy *wiphy)
+     #ifdef CONFIG_RX_SKBLIST
+ 	ret = rwnx_ipc_rxbuf_init(rwnx_hw, 2048);
+     #else
+-    ret = rwnx_ipc_rxbuf_init(rwnx_hw, (rwnx_hw, (4 * (rwnx_hw->mod_params->amsdu_rx_max + 1) + 1) * 1024));
++	ret = rwnx_ipc_rxbuf_init(rwnx_hw, max_t(u32, (4 * (rwnx_hw->mod_params->amsdu_rx_max + 1) + 1) * 1024, 12288));
+     #endif
+ 	if (ret) {
+ 		wiphy_err(wiphy, "Cannot allocate the RX buffers\n");
+diff --git a/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/rwnx_rx.c b/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/rwnx_rx.c
+index 8110169..160a69f 100644
+--- a/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/rwnx_rx.c
++++ b/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/rwnx_rx.c
+@@ -2453,14 +2453,16 @@ void rwnx_rxdata_process_amsdu(struct rwnx_hw *rwnx_hw, struct sk_buff *skb, u8
+     sub_skb = NULL;
+     while (skb->len > 16) {
+         sublen = (skb->data[12]<<8)|(skb->data[13]);
++        if (sublen < 6 || skb->len < (sublen + 14)) {
++            txrx_err("accroding to amsdu: invalid sublen=%u skb_len=%u\n", sublen, skb->len);
++            break;
++        }
+         if (skb->len > (sublen+14))
+             len_alligned = roundup(sublen + 14, 4);
+-        else if (skb->len == (sublen+14))
++        else
+             len_alligned = sublen+14;
+-        else {
+-            txrx_err("accroding to amsdu: this will not happen\n");
+-            break;
+-        }
++        if (len_alligned > skb->len)
++            len_alligned = skb->len;
+         //printk("sublen = %d, %x, %x, %x, %x\r\n", sublen,skb->data[0], skb->data[1], skb->data[12], skb->data[13]);
+     #if 1
+         sub_skb = __dev_alloc_skb(sublen - 6 + 12, GFP_ATOMIC);
+@@ -2476,7 +2478,7 @@ void rwnx_rxdata_process_amsdu(struct rwnx_hw *rwnx_hw, struct sk_buff *skb, u8
+         rwnx_vif = rwnx_rx_get_vif(rwnx_hw, vif_idx);
+         if (!rwnx_vif) {
+             txrx_err("Frame received but no active vif (%d)", vif_idx);
+-            //dev_kfree_skb(sub_skb);
++            dev_kfree_skb_any(sub_skb);
+             break;
+         }
+         __skb_queue_tail(list, sub_skb);
+@@ -2487,6 +2489,7 @@ void rwnx_rxdata_process_amsdu(struct rwnx_hw *rwnx_hw, struct sk_buff *skb, u8
+     #endif
+         skb_pull(skb, len_alligned);
+     }
++    dev_kfree_skb_any(skb);
+     #else
+     while(sub_skb) {
+         //rwnx_data_dump("sub amsdu: ", sub_skb->data, 24);
+@@ -2860,6 +2863,10 @@ check_len_update:
+                 txrx_err("rx eapol\n");
+ 			
+ 			
++			if (unlikely(skb->len < pull_len)) {
++				dev_kfree_skb_any(skb);
++				goto end;
++			}
+ 			if (is_amsdu) {
+ //Check NETGEAR R7000 router's AMSDU packet format for compliance. start
+                 //AICWFDBG(LOGDEBUG, "%s is amsdu pkt pull_len:%d %x %x %x\r\n", __func__,
+diff --git a/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/rwnx_utils.c b/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/rwnx_utils.c
+index dd8b56a..48f9945 100644
+--- a/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/rwnx_utils.c
++++ b/src/PCIE/driver_fw/driver/aic8800d80x2/aic8800_fdrv/rwnx_utils.c
+@@ -379,7 +379,7 @@ void rwnx_ipc_buf_e2a_sync_back(struct rwnx_hw *rwnx_hw, struct rwnx_ipc_buf *bu
+ static int rwnx_ipc_rxskb_alloc(struct rwnx_hw *rwnx_hw,
+                                 struct rwnx_ipc_buf *buf, size_t skb_size)
+ {
+-    struct sk_buff *skb = __dev_alloc_skb(skb_size, GFP_DMA32|GFP_ATOMIC);
++    struct sk_buff *skb = __dev_alloc_skb(skb_size, GFP_ATOMIC);
+ 
+     if (unlikely(!skb)) {
+         dev_err(rwnx_hw->dev, "Allocation of RX skb failed\n");
