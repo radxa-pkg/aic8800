@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shen Mintao <cx330.shen@autocore.ai>
+Date: Fri, 18 Dec 2026 15:31:59 +0900
+Subject: [PATCH] usb: pass loader thread start failures to the probe
+
+Both threads are started before either result is checked. Clear both error pointers and return a negative errno so probe never starts the bus after a failed thread launch. Leave cleanup to the sole caller, which already unwinds the bus and RX queue. This also avoids a second teardown on command buffer allocation failure.
+---
+ .../driver_fw/drivers/aic8800/aic_load_fw/aic_txrxif.c | 18 +++++++-----------
+ 1 file changed, 7 insertions(+), 11 deletions(-)
+
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic_load_fw/aic_txrxif.c b/src/USB/driver_fw/drivers/aic8800/aic_load_fw/aic_txrxif.c
+index 4976933..51a29c7 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic_load_fw/aic_txrxif.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic_load_fw/aic_txrxif.c
+@@ -46,9 +46,8 @@ int aicwf_bus_init(uint bus_hdrlen, struct device *dev)
+     bus_if->cmd_buf = kzalloc(CMD_BUF_MAX, GFP_KERNEL);
+     #endif
+     if(!bus_if->cmd_buf) {
+-        ret = -ENOMEM;
+         txrx_err("proto_attach failed\n");
+-        goto fail;
++        return -ENOMEM;
+     }
+     memset(bus_if->cmd_buf, '\0', CMD_BUF_MAX);
+ 
+@@ -64,21 +63,18 @@ int aicwf_bus_init(uint bus_hdrlen, struct device *dev)
+ #endif
+ 
+     if (IS_ERR(bus_if->bustx_thread)) {
+-        bus_if->bustx_thread  = NULL;
++        ret = PTR_ERR(bus_if->bustx_thread);
++        bus_if->bustx_thread = NULL;
+         txrx_err("aicwf_bustx_thread run fail\n");
+-        goto fail;
+     }
+ 
+     if (IS_ERR(bus_if->busrx_thread)) {
+-        bus_if->busrx_thread  = NULL;
+-        txrx_err("aicwf_bustx_thread run fail\n");
+-        goto fail;
++        ret = PTR_ERR(bus_if->busrx_thread);
++        bus_if->busrx_thread = NULL;
++        txrx_err("aicwf_busrx_thread run fail\n");
+     }
+ 
+-    return ret;
+-fail:
+-    aicwf_bus_deinit(dev);
+-
++    /* The USB probe unwinds both threads and the command buffer on error. */
+     return ret;
+ }
+ 
