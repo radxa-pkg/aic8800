@@ -34,3 +34,4 @@ fix-linux-7.4-build.patch
 fix-linux-7.3-usb-firmware-init-fs.patch
 fix-usb-loader-cmd-mgr-null.patch
 fix-usb-loader-rx-bounds.patch
+fix-usb-loader-rx-alloc-fail.patch
