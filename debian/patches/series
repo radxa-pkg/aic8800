@@ -39,3 +39,4 @@ fix-usb-task-init-order.patch
 fix-usb-teardown-rx-order.patch
 fix-usb-reorder-timers-stop.patch
 fix-usb-message-without-vif.patch
+fix-usb-rejected-cmd-free.patch
