@@ -36,3 +36,4 @@ fix-usb-loader-cmd-mgr-null.patch
 fix-usb-loader-rx-bounds.patch
 fix-usb-loader-rx-alloc-fail.patch
 fix-usb-loader-thread-fail.patch
+fix-usb-loader-confirm-timeout.patch
