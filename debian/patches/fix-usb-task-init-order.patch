@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NomDeTom <nomdetom@protonmail.com>
+Date: Tue, 1 Dec 2026 22:16:20 +0000
+Subject: [PATCH] usb: set up the rwnx tasklet before messages arrive
+
+The receive path publishes rwnx_hw (usbdev->rwnx_hw) at rwnx_main.c:9132, and a firmware indication (MM_CHANNEL_SWITCH_IND or MM_P2P_VIF_PS_CHANGE_IND) delivered from then on calls tasklet_schedule(&rwnx_hw->task). The tasklet was not initialised until late in rwnx_cfg80211_init, so an indication in that window ran a zeroed tasklet: tasklet_action_common called a NULL function in ksoftirqd (PC 0).
+
+Initialise the tasklet before rwnx_hw is published, and have rwnx_task do nothing until task_ready is set (released after rwnx_hwq_init, the TXQ idx setup, rwnx_mu_group_init and tx_lock; acquired at the top of rwnx_task). Then an early indication is dropped instead of crashing, and once the state exists the tasklet processes as before.
+
+Safe that early: tasklet_init() only fills the tasklet with the function and the rwnx_hw argument (rwnx_hw is zeroed by wiphy_new); rwnx_task touches only tx_lock and the TXQ/mu_group state it checks for first. It does not touch the vifs, the command manager or firmware state, so the ordering of the rest of init is unchanged.
+---
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_defs.h | 1 +
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_irqs.c | 5 +++++
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c | 9 +++++++--
+ 3 files changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_defs.h b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_defs.h
+index bab1e83..9785ae1 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_defs.h
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_defs.h
+@@ -818,6 +818,7 @@ struct rwnx_hw {
+     struct mutex mutex;                         /* per-device perimeter lock */
+ 
+     struct tasklet_struct task;
++    bool task_ready;                            /* tasklet and the TX state rwnx_task uses exist */
+     struct mm_version_cfm version_cfm;          /* Lower layers versions - obtained via MM_VERSION_REQ */
+ 
+     u32 tcp_pacing_shift;
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_irqs.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_irqs.c
+index 3c32fa8..156cb29 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_irqs.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_irqs.c
+@@ -34,6 +34,11 @@ irqreturn_t rwnx_irq_hdlr(int irq, void *dev_id)
+ void rwnx_task(unsigned long data)
+ {
+     struct rwnx_hw *rwnx_hw = (struct rwnx_hw *)data;
++
++    /* Scheduled from a firmware indication as soon as messages can arrive; the TX queues and
++     * tx_lock do not exist yet during part of init, so do nothing until they do. */
++    if (!smp_load_acquire(&rwnx_hw->task_ready))
++        return;
+     REG_SW_SET_PROFILING(rwnx_hw, SW_PROF_RWNX_IPC_IRQ_HDLR);
+ 
+ #if 0
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
+index e040622..0229686 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
+@@ -9067,6 +9067,11 @@ if((g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8801) ||
+     rwnx_hw->wiphy = wiphy;
+     rwnx_hw->plat = rwnx_plat;
+     rwnx_hw->dev = rwnx_platform_get_dev(rwnx_plat);
++    /* The receive path can deliver a firmware indication as soon as rwnx_hw is published below;
++     * initialise the TX bottom half first so an indication cannot schedule an uninitialised
++     * tasklet. rwnx_task returns until task_ready, set once the TX queues and tx_lock exist. */
++    rwnx_hw->task_ready = false;
++    tasklet_init(&rwnx_hw->task, rwnx_task, (unsigned long)rwnx_hw);
+ #ifdef AICWF_SDIO_SUPPORT
+     rwnx_hw->sdiodev = rwnx_plat->sdiodev;
+     rwnx_plat->sdiodev->rwnx_hw = rwnx_hw;
+@@ -9154,6 +9159,8 @@ if((g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8801) ||
+     mutex_init(&rwnx_hw->mutex);
+     mutex_init(&rwnx_hw->dbgdump_elem.mutex);
+     spin_lock_init(&rwnx_hw->tx_lock);
++    /* The TX queues, mu_group and tx_lock now exist; rwnx_task may process the queues. */
++    smp_store_release(&rwnx_hw->task_ready, true);
+     spin_lock_init(&rwnx_hw->cb_lock);
+ 
+ 	INIT_WORK(&rwnx_hw->apmStalossWork, apm_staloss_work_process);
+@@ -9302,8 +9309,6 @@ if((g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8801) ||
+     wiphy->max_sched_scan_ie_len = 2048;
+ #endif//CONFIG_SCHED_SCAN
+ 
+-    tasklet_init(&rwnx_hw->task, rwnx_task, (unsigned long)rwnx_hw);
+-
+ 	//init ic rf
+ 	if((ret = rwnx_ic_rf_init(rwnx_hw))){
+ 		goto err_lmac_reqs;
