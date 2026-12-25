@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NomDeTom <nomdetom@protonmail.com>
+Date: Fri, 25 Dec 2026 10:19:44 +0000
+Subject: [PATCH] usb: hold the wake lock of the command queue's own device
+
+The lock was taken through a global that a second adapter replaces, and released through the queue's own device. With two adapters one lock was never released and the other was released without being held.
+---
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
+index 330fba9..1de5c38 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
+@@ -147,7 +147,7 @@ int cmd_mgr_queue_force_defer(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd
+ 
+     list_add_tail(&cmd->list, &cmd_mgr->cmds);
+     if(cmd_mgr->queue_sz == 0){
+-        rwnx_wakeup_lock(g_rwnx_plat->usbdev->rwnx_hw->ws_tx);
++        rwnx_wakeup_lock(container_of(cmd_mgr, struct aic_usb_dev, cmd_mgr)->rwnx_hw->ws_tx);
+     }
+     cmd_mgr->queue_sz++;
+     spin_unlock_bh(&cmd_mgr->lock);
+@@ -253,7 +253,7 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
+ 
+     list_add_tail(&cmd->list, &cmd_mgr->cmds);
+     if(cmd_mgr->queue_sz == 0){
+-        rwnx_wakeup_lock(g_rwnx_plat->usbdev->rwnx_hw->ws_tx);
++        rwnx_wakeup_lock(container_of(cmd_mgr, struct aic_usb_dev, cmd_mgr)->rwnx_hw->ws_tx);
+     }
+     cmd_mgr->queue_sz++;
+ 
