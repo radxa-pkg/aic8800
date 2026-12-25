@@ -38,3 +38,4 @@ fix-usb-loader-rx-alloc-fail.patch
 fix-usb-loader-thread-fail.patch
 fix-usb-loader-confirm-timeout.patch
 fix-usb-loader-rx-length.patch
+fix-usb-loader-probe-error.patch
