@@ -41,3 +41,4 @@ fix-usb-reorder-timers-stop.patch
 fix-usb-message-without-vif.patch
 fix-usb-rejected-cmd-free.patch
 fix-usb-timed-out-cmd-retire.patch
+fix-usb-cmd-buf-free-order.patch
