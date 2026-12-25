@@ -37,3 +37,4 @@ fix-usb-rx-platform-ready.patch
 fix-usb-rx-cmd-mgr-ready.patch
 fix-usb-task-init-order.patch
 fix-usb-teardown-rx-order.patch
+fix-usb-reorder-timers-stop.patch
