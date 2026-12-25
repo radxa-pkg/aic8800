@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NomDeTom <nomdetom@protonmail.com>
+Date: Fri, 25 Dec 2026 10:20:12 +0000
+Subject: [PATCH] usb: end a scan whose start was dropped
+
+A scan start waiting behind another command was dropped when that command timed out, or timed out itself in the worker. cfg80211 had already been told that the scan was running, and waited for its end for good. It is now reported as aborted.
+---
+ .../drivers/aic8800/aic8800_fdrv/rwnx_cmds.c       | 52 +++++++++++++++++++---
+ 1 file changed, 46 insertions(+), 6 deletions(-)
+
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
+index 1de5c38..53283fa 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
+@@ -74,31 +74,71 @@ static void cmd_unqueue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
+     }
+ }
+ 
+-/* Only unclaimed commands still own an unsent message and have no waiter. */
+-static void cmd_drop_pending(struct rwnx_cmd_mgr *cmd_mgr)
++/* Only unclaimed commands still own an unsent message and have no waiter. True: a scan start was among them. */
++static bool cmd_drop_pending(struct rwnx_cmd_mgr *cmd_mgr)
+ {
+     struct rwnx_cmd *cur, *nxt;
++    bool scan = false;
+ 
+     lockdep_assert_held(&cmd_mgr->lock);
+     list_for_each_entry_safe(cur, nxt, &cmd_mgr->cmds, list) {
+         if (!(cur->flags & RWNX_CMD_FLAG_WAIT_PUSH))
+             continue;
++        if (cur->id == SCANU_START_REQ)
++            scan = true;
+         cmd_unqueue(cmd_mgr, cur);
+         kfree(cur->a2e_msg);
+         rwnx_cmd_free(cur);
+     }
++    return scan;
+ }
+ 
+-static void cmd_timeout(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
++/* cfg80211 was told that the scan had started, and it never will: end it as aborted. */
++static void cmd_scan_lost(struct rwnx_cmd_mgr *cmd_mgr)
+ {
++    struct rwnx_hw *rwnx_hw = container_of(cmd_mgr, struct aic_usb_dev, cmd_mgr)->rwnx_hw;
++    struct cfg80211_scan_request *request;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
++    struct cfg80211_scan_info info = {
++        .aborted = true,
++    };
++#endif
++
++#ifdef CONFIG_USE_WIRELESS_EXT
++    /* An old-style scan waits with a timeout of its own. */
++    if (rwnx_hw->wext_scan)
++        return;
++#endif
++#ifdef CONFIG_SCHED_SCAN
++    if (rwnx_hw->is_sched_scan)
++        return;
++#endif
++    request = xchg(&rwnx_hw->scan_request, NULL);
++    rwnx_hw->scanning = 0;
++    if (!request)
++        return;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
++    cfg80211_scan_done(request, &info);
++#else
++    cfg80211_scan_done(request, true);
++#endif
++}
++
++/* @deferred: the command was sent by the worker, so its sender has already been told that it was accepted. */
++static void cmd_timeout(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd, bool deferred)
++{
++    bool scan = deferred && cmd->id == SCANU_START_REQ;
++
+     spin_lock_bh(&cmd_mgr->lock);
+     if (cmd_mgr->state != RWNX_CMD_MGR_STATE_DEINIT)
+         cmd_mgr->state = RWNX_CMD_MGR_STATE_CRASHED;
+     if (!(cmd->flags & RWNX_CMD_FLAG_DONE))
+         cmd->result = -ETIMEDOUT;
+     cmd_unqueue(cmd_mgr, cmd);
+-    cmd_drop_pending(cmd_mgr);
++    scan |= cmd_drop_pending(cmd_mgr);
+     spin_unlock_bh(&cmd_mgr->lock);
++    if (scan)
++        cmd_scan_lost(cmd_mgr);
+ }
+ 
+ int cmd_mgr_queue_force_defer(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
+@@ -311,7 +351,7 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
+         #endif
+ 
+             cmd_dump(cmd);
+-            cmd_timeout(cmd_mgr, cmd);
++            cmd_timeout(cmd_mgr, cmd, false);
+             /* The sender returns this slot on queue errors. */
+             ret = -ETIMEDOUT;
+         }
+@@ -421,7 +461,7 @@ void cmd_mgr_task_process(struct work_struct *work)
+             if (!wait_for_completion_killable_timeout(&next->complete, tout)) {
+                 printk(KERN_CRIT"%s cmd timed-out cmd_mgr->queue_sz:%d\n", __func__, cmd_mgr->queue_sz);
+                 cmd_dump(next);
+-                cmd_timeout(cmd_mgr, next);
++                cmd_timeout(cmd_mgr, next, true);
+             } else {
+                 spin_lock_bh(&cmd_mgr->lock);
+                 cmd_unqueue(cmd_mgr, next);

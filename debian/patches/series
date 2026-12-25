@@ -37,3 +37,4 @@ fix-usb-timed-out-cmd-retire.patch
 fix-usb-cmd-buf-free-order.patch
 fix-usb-scan-start-error.patch
 fix-usb-wake-lock-owner.patch
+fix-usb-dropped-scan-start.patch
