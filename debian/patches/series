@@ -32,3 +32,10 @@ fix-sprintf-fw-path-overlap.patch
 fix-usb-aic8800dc-mcu-variant.patch
 fix-linux-7.4-build.patch
 fix-linux-7.3-usb-firmware-init-fs.patch
+fix-usb-rejected-cmd-free.patch
+fix-usb-timed-out-cmd-retire.patch
+fix-usb-cmd-buf-free-order.patch
+fix-usb-scan-start-error.patch
+fix-usb-wake-lock-owner.patch
+fix-usb-dropped-scan-start.patch
+fix-usb-cmd-worker-stop.patch
