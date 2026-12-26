@@ -48,3 +48,4 @@ fix-usb-dropped-scan-start.patch
 fix-usb-cmd-worker-stop.patch
 fix-usb-cmd-timeout-reset.patch
 fix-usb-fw-state-at-timeout.patch
+fix-usb-stall-watch.patch
