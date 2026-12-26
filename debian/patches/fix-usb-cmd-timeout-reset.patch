@@ -1,0 +1,331 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NomDeTom <nomdetom@protonmail.com>
+Date: Thu, 24 Dec 2026 17:24:13 +0000
+Subject: [PATCH] usb: reset the AIC8800DC after a command timeout
+
+After one unconfirmed command the driver refuses every later one until the
+module is reloaded. On the AIC8800DC, reset the USB device instead, so it
+probes again and loads the firmware afresh. The chip stays powered through a
+USB reset and can hang at its first firmware start, so the next probe reboots
+it first.
+
+A reset happens at most once every 30 s on each USB port. The reboot owed to
+the next probe is kept until a probe uses it or the device disconnects.
+recoveries and recovered_at in sysfs report the resets.
+
+No reset is asked for when the chip has left the bus by itself, as it comes
+back clean, or during a probe, where the USB core would skip it. In testing, a
+USB reset did not bring back a chip that stopped answering during a probe.
+
+Other chips are not reset: the recovery has only been tested on the DC.
+---
+ .../drivers/aic8800/aic8800_fdrv/aicwf_usb.c       |   8 +
+ .../drivers/aic8800/aic8800_fdrv/aicwf_usb.h       |   1 +
+ .../drivers/aic8800/aic8800_fdrv/rwnx_cmds.c       | 170 ++++++++++++++++++++-
+ .../drivers/aic8800/aic8800_fdrv/rwnx_cmds.h       |   6 +
+ .../drivers/aic8800/aic8800_fdrv/rwnx_main.c       |  11 ++
+ 5 files changed, 193 insertions(+), 3 deletions(-)
+
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
+index 4343d2c..16b40ce 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
+@@ -2454,6 +2454,7 @@ static int aicwf_usb_probe(struct usb_interface *intf, const struct usb_device_i
+ 
+ 
+     usb_dev->udev = usb;
++    usb_dev->intf = intf;
+     usb_dev->dev = &usb->dev;
+     usb_set_intfdata(intf, usb_dev);
+ 
+@@ -2579,6 +2580,13 @@ static void aicwf_usb_disconnect(struct usb_interface *intf)
+ 	}
+ #endif
+     aicwf_bus_deinit(usb_dev->dev);
++
++    /* Keep the reboot owed to the probe that follows a reset: USB core unbinds the interface before resetting it,
++     * while the device is still attached, and a failed reset leaves needs_binding set for its later unbind. A real
++     * disconnect has no probe left to consume the reboot. */
++    if (usb_dev->udev && usb_dev->udev->state == USB_STATE_NOTATTACHED && !intf->needs_binding)
++        aicwf_port_cancel(usb_dev->udev);
++
+     aicwf_usb_deinit(usb_dev);
+ 
+ #ifdef CONFIG_GPIO_WAKEUP
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.h b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.h
+index f0ed13f..ba626af 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.h
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.h
+@@ -119,6 +119,7 @@ struct aic_usb_dev {
+     struct rwnx_hw *rwnx_hw;
+     struct aicwf_bus *bus_if;
+     struct usb_device *udev;
++    struct usb_interface *intf;
+     struct device *dev;
+     struct aicwf_rx_priv* rx_priv;
+     enum aicwf_usb_state state;
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
+index 4fa1e1e..195499d 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
+@@ -39,6 +39,156 @@ static void cmd_dump(const struct rwnx_cmd *cmd)
+            cmd->reqid, cmd->reqid != (lmac_msg_id_t)-1 ? RWNX_ID2STR(cmd->reqid) : "none");
+ }
+ 
++#ifdef AICWF_USB_SUPPORT
++#define RESET_INTERVAL	(30 * HZ)
++
++/* Kept per USB port (bus and path) rather than per device: each reset brings a new usb_device. The rate limit and the
++ * reboot owed to the next probe have separate lifetimes: the entry is held for RESET_INTERVAL after a reset, and until
++ * a probe consumes the reboot, even if that is later. An entry is free only when neither applies, so a pending reboot
++ * is never overwritten. In 64-bit jiffies: unsigned long wraps on 32-bit hosts. */
++struct aicwf_port {
++    int busnum;
++    char devpath[16];
++    u64 last_reset;
++    bool reboot_on_probe;
++};
++static struct aicwf_port aicwf_ports[8];
++static DEFINE_SPINLOCK(aicwf_ports_lock);
++
++/* The rate limit: a reset at this port within RESET_INTERVAL. */
++static bool aicwf_port_cooling(const struct aicwf_port *port)
++{
++    return port->busnum && time_before64(get_jiffies_64(), port->last_reset + RESET_INTERVAL);
++}
++
++/* The entry still carries state: the rate limit, or a reboot no probe has consumed yet. */
++static bool aicwf_port_used(const struct aicwf_port *port)
++{
++    return port->busnum && (aicwf_port_cooling(port) || port->reboot_on_probe);
++}
++
++/* The entry of udev's port, whatever its state; NULL if it has none. Never takes an entry. */
++static struct aicwf_port *aicwf_port_find(struct usb_device *udev)
++{
++    int i;
++
++    lockdep_assert_held(&aicwf_ports_lock);
++    for (i = 0; i < ARRAY_SIZE(aicwf_ports); i++) {
++        struct aicwf_port *port = &aicwf_ports[i];
++
++        if (port->busnum == udev->bus->busnum && !strcmp(port->devpath, udev->devpath))
++            return port;
++    }
++    return NULL;
++}
++
++/* A free entry for udev's port, which has none; NULL when every entry is used (8 ports still rate-limited or owing a
++ * reboot). */
++static struct aicwf_port *aicwf_port_take(struct usb_device *udev)
++{
++    int i;
++
++    lockdep_assert_held(&aicwf_ports_lock);
++    for (i = 0; i < ARRAY_SIZE(aicwf_ports); i++) {
++        struct aicwf_port *port = &aicwf_ports[i];
++
++        if (aicwf_port_used(port))
++            continue;
++        port->busnum = udev->bus->busnum;
++        strscpy(port->devpath, udev->devpath, sizeof(port->devpath));
++        port->last_reset = 0;
++        port->reboot_on_probe = false;
++        return port;
++    }
++    return NULL;
++}
++
++/* True once after cmd_mgr_reset_device() reset the device at udev's port. */
++bool aicwf_reboot_chip_on_probe(struct usb_device *udev)
++{
++    struct aicwf_port *port;
++    bool reboot = false;
++
++    spin_lock_bh(&aicwf_ports_lock);
++    port = aicwf_port_find(udev);
++    if (port && port->reboot_on_probe) {
++        reboot = true;
++        port->reboot_on_probe = false;
++    }
++    spin_unlock_bh(&aicwf_ports_lock);
++    return reboot;
++}
++
++/* The device is gone: no probe will consume its reboot. Leave the rate-limit time in place. */
++void aicwf_port_cancel(struct usb_device *udev)
++{
++    struct aicwf_port *port;
++
++    spin_lock_bh(&aicwf_ports_lock);
++    port = aicwf_port_find(udev);
++    if (port)
++        port->reboot_on_probe = false;
++    spin_unlock_bh(&aicwf_ports_lock);
++}
++#endif
++
++/* Read-only: lets user space tell the driver's own reset from a fault, and wait for the device to come back. */
++static unsigned int recoveries;
++module_param(recoveries, uint, 0444);
++MODULE_PARM_DESC(recoveries, "How many device resets have been asked for on a command timeout");
++static long recovered_at;
++module_param(recovered_at, long, 0444);
++MODULE_PARM_DESC(recovered_at, "When the last reset was asked for, in seconds since boot as in /proc/uptime (0: none)");
++
++/* The one chip this is tested on: the state reads, the stall watch and the reset are for it alone. */
++static bool recovery_chip(struct aic_usb_dev *usbdev)
++{
++    return usbdev && usbdev->chipid == PRODUCT_ID_AIC8800DC;
++}
++
++/* The firmware stopped answering: reset the USB device, so the driver probes again and loads the firmware afresh.
++ * At most once per RESET_INTERVAL on each port, and only with an entry to keep the reboot that must follow; the
++ * commands refused meanwhile ask again. */
++static void cmd_mgr_reset_device(struct rwnx_cmd_mgr *cmd_mgr)
++{
++#ifdef AICWF_USB_SUPPORT
++    struct aic_usb_dev *usbdev = container_of(cmd_mgr, struct aic_usb_dev, cmd_mgr);
++    struct aicwf_port *port;
++
++    if (!recovery_chip(usbdev))
++        return;
++    if (!usbdev->intf || cmd_mgr->state == RWNX_CMD_MGR_STATE_DEINIT)
++        return;
++    /* The chip has left the bus by itself, during a probe for one: it comes back clean, owed no reset or reboot. */
++    if (usbdev->udev->state == USB_STATE_NOTATTACHED)
++        return;
++    /* During a probe the USB core skips a queued reset: the failed probe has unbound the interface by then. */
++    if (usbdev->intf->condition == USB_INTERFACE_BINDING)
++        return;
++    spin_lock_bh(&aicwf_ports_lock);
++    port = aicwf_port_find(usbdev->udev);
++    if (port) {
++        if (aicwf_port_cooling(port)) {
++            spin_unlock_bh(&aicwf_ports_lock);
++            return;
++        }
++    } else {
++        port = aicwf_port_take(usbdev->udev);
++        if (!port) {
++            spin_unlock_bh(&aicwf_ports_lock);
++            return;
++        }
++    }
++    port->last_reset = get_jiffies_64();
++    port->reboot_on_probe = true;
++    spin_unlock_bh(&aicwf_ports_lock);
++    recoveries++;
++    recovered_at = (long)ktime_get_boottime_seconds();
++    printk(KERN_CRIT "aic8800: firmware not answering: resetting the device to load it afresh\n");
++    usb_queue_reset_device(usbdev->intf);
++#endif
++}
++
+ /**
+  *
+  */
+@@ -152,11 +302,15 @@ int cmd_mgr_queue_force_defer(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd
+     spin_lock_bh(&cmd_mgr->lock);
+ 
+     if (cmd_mgr->state != RWNX_CMD_MGR_STATE_INITED) {
+-        if (cmd_mgr->state == RWNX_CMD_MGR_STATE_CRASHED)
++        bool crashed = cmd_mgr->state == RWNX_CMD_MGR_STATE_CRASHED;
++
++        if (crashed)
+             printk(KERN_CRIT"cmd queue crashed\n");
+         kfree(cmd->a2e_msg);
+         cmd->result = -EPIPE;
+         spin_unlock_bh(&cmd_mgr->lock);
++        if (crashed)
++            cmd_mgr_reset_device(cmd_mgr);
+         return -EPIPE;
+     }
+ 
+@@ -220,11 +374,15 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
+         do {
+ 			spin_lock_bh(&cmd_mgr->lock);
+ 			if (cmd_mgr->state != RWNX_CMD_MGR_STATE_INITED) {
+-				if (cmd_mgr->state == RWNX_CMD_MGR_STATE_CRASHED)
++				bool crashed = cmd_mgr->state == RWNX_CMD_MGR_STATE_CRASHED;
++
++				if (crashed)
+ 					AICWFDBG(LOGERROR, "cmd queue crashed\n");
+ 				kfree(cmd->a2e_msg);
+ 				cmd->result = -EPIPE;
+ 				spin_unlock_bh(&cmd_mgr->lock);
++				if (crashed)
++					cmd_mgr_reset_device(cmd_mgr);
+ 				return -EPIPE;
+ 			}
+             empty = list_empty(&cmd_mgr->cmds);
+@@ -242,11 +400,15 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
+     } else {
+ 			spin_lock_bh(&cmd_mgr->lock);
+ 			if (cmd_mgr->state != RWNX_CMD_MGR_STATE_INITED) {
+-				if (cmd_mgr->state == RWNX_CMD_MGR_STATE_CRASHED)
++				bool crashed = cmd_mgr->state == RWNX_CMD_MGR_STATE_CRASHED;
++
++				if (crashed)
+ 					printk(KERN_CRIT"cmd queue crashed\n");
+ 				kfree(cmd->a2e_msg);
+ 				cmd->result = -EPIPE;
+ 				spin_unlock_bh(&cmd_mgr->lock);
++				if (crashed)
++					cmd_mgr_reset_device(cmd_mgr);
+ 				return -EPIPE;
+ 		}
+ 	}
+@@ -354,6 +516,7 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
+             cmd_timeout(cmd_mgr, cmd, false);
+             /* The sender returns this slot on queue errors. */
+             ret = -ETIMEDOUT;
++            cmd_mgr_reset_device(cmd_mgr);
+         }
+ 		else{
+ 			spin_lock_bh(&cmd_mgr->lock);
+@@ -462,6 +625,7 @@ void cmd_mgr_task_process(struct work_struct *work)
+                 printk(KERN_CRIT"%s cmd timed-out cmd_mgr->queue_sz:%d\n", __func__, cmd_mgr->queue_sz);
+                 cmd_dump(next);
+                 cmd_timeout(cmd_mgr, next, true);
++                cmd_mgr_reset_device(cmd_mgr);
+             } else {
+                 spin_lock_bh(&cmd_mgr->lock);
+                 cmd_unqueue(cmd_mgr, next);
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.h b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.h
+index bf5528e..da2b4bd 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.h
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.h
+@@ -119,4 +119,10 @@ int cmd_mgr_queue_force_defer(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd
+ void aicwf_set_cmd_tx(void *dev, struct lmac_msg *msg, uint len);
+ void cmd_mgr_task_process(struct work_struct *work);
+ 
++#ifdef AICWF_USB_SUPPORT
++struct usb_device;
++bool aicwf_reboot_chip_on_probe(struct usb_device *udev);
++void aicwf_port_cancel(struct usb_device *udev);
++#endif
++
+ #endif /* _RWNX_CMDS_H_ */
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
+index 12bf85d..e166b5b 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
+@@ -8887,6 +8887,17 @@ static int start_from_bootrom(struct rwnx_hw *rwnx_hw)
+ 
+ int rwnx_ic_system_init(struct rwnx_hw *rwnx_hw){
+ 
++	/* A USB reset leaves the DC powered, and the firmware loaded afresh can hang at its first start. After a
++	 * reset for a stall, reboot the chip first: it leaves the bus, and the next probe starts it clean. */
++#ifdef AICWF_USB_SUPPORT
++	if (aicwf_reboot_chip_on_probe(rwnx_hw->usbdev->udev) &&
++	    rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800DC &&
++	    !rwnx_send_reboot(rwnx_hw)) {
++		printk(KERN_CRIT "aic8800: rebooted the chip after the reset\n");
++		return -1;
++	}
++#endif
++
+ 	if(rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8801){
+ 		system_config(rwnx_hw);
+ 	}else if(rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800DC ||

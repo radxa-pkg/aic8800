@@ -1,0 +1,283 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NomDeTom <nomdetom@protonmail.com>
+Date: Thu, 24 Dec 2026 17:24:13 +0000
+Subject: [PATCH] usb: watch joins and disconnects for a stalled firmware
+
+A stall otherwise shows only after the supplicant's and the command's
+timeouts, about 20 s. stall_watch looks for a join whose scan stays on its
+channel for 2 s, and for a disconnect not confirmed within 1 s.
+
+The default, 1, only logs. 2 resets the device at that point. The watch is per
+device and is cancelled before the platform goes, on both the disconnect and
+the module unload paths.
+---
+ .../drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c    |   1 +
+ .../drivers/aic8800/aic8800_fdrv/aicwf_usb.c       |   3 +
+ .../drivers/aic8800/aic8800_fdrv/aicwf_usb.h       |   4 +
+ .../drivers/aic8800/aic8800_fdrv/rwnx_cmds.c       | 118 ++++++++++++++++++++-
+ .../drivers/aic8800/aic8800_fdrv/rwnx_cmds.h       |   6 ++
+ .../drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c     |   2 +
+ .../drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c     |   8 +-
+ 7 files changed, 139 insertions(+), 3 deletions(-)
+
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c
+index e034acf..f764bbc 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c
+@@ -232,6 +232,7 @@ void aicwf_bus_deinit(struct device *dev)
+     bus_if = dev_get_drvdata(dev);
+ #ifdef AICWF_USB_SUPPORT
+     usb = bus_if->bus_priv.usb;
++    aicwf_join_watch_cancel(usb);
+     aicwf_usb_stop_rx(usb);
+ 
+     if(g_rwnx_plat && g_rwnx_plat->enabled){
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
+index 16b40ce..3c163c9 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
+@@ -2424,6 +2424,8 @@ static int aicwf_usb_probe(struct usb_interface *intf, const struct usb_device_i
+         AICWFDBG(LOGERROR, "%s usb_dev kzalloc fail\r\n", __func__);
+         return -ENOMEM;
+     }
++    /* Before anything can fail: every cleanup path cancels the stall watch (aicwf_bus_deinit). */
++    INIT_DELAYED_WORK(&usb_dev->join_watch_work, join_watch_tick);
+ 
+     usb_dev->usb_tx_buf = vmalloc(sizeof(struct aicwf_usb_buf) * AICWF_USB_TX_URBS);
+     usb_dev->usb_rx_buf = vmalloc(sizeof(struct aicwf_usb_buf) * AICWF_USB_RX_URBS);
+@@ -2750,6 +2752,7 @@ void aicwf_usb_exit(void)
+     if(g_rwnx_plat && g_rwnx_plat->enabled){
+         struct aic_usb_dev *usb = g_rwnx_plat->usbdev;
+ 
++        aicwf_join_watch_cancel(usb);
+ #ifdef CONFIG_RWNX_FULLMAC
+         /* A live module unload still needs the firmware stop confirmation. */
+         if (READ_ONCE(usb->state) == USB_UP_ST) {
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.h b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.h
+index ba626af..d30c2a4 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.h
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.h
+@@ -124,6 +124,10 @@ struct aic_usb_dev {
+     struct aicwf_rx_priv* rx_priv;
+     enum aicwf_usb_state state;
+     struct rwnx_cmd_mgr cmd_mgr;
++    /* The stall watch (rwnx_cmds.c): this device's join watch. */
++    struct delayed_work join_watch_work;
++    bool join_watch_on;
++    unsigned long join_watch_since, join_scan_since;
+ 
+ #ifdef CONFIG_USB_TX_AGGR
+     struct aicwf_tx_priv *tx_priv;
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
+index e9d77f3..64f381e 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
+@@ -163,7 +163,7 @@ static const struct { u32 addr; const char *name; } fw_state_regs[] = {
+     { DC_MM_STATE, "MM" }, { DC_MAC_STATE, "MAC" },
+ };
+ 
+-/* A read of the firmware's state (the reads above), known by its address: never waits for a busy
++/* A read of the firmware's state (the reads above, the join watch's too), known by its address: never waits for a busy
+  * queue, waits STATE_READ_MS for its answer, and without one is dropped, never the manager crashed or the device reset.
+  * Looked at before the request is sent (the queue frees it then). */
+ static bool fw_state_read(struct rwnx_cmd *cmd)
+@@ -220,6 +220,116 @@ static void cmd_mgr_log_fw_state(struct aic_usb_dev *usbdev, lmac_msg_id_t timed
+     printk(KERN_CRIT "aic8800: firmware state after %s timed out:%s\n", RWNX_ID2STR(timed_out), line);
+ }
+ 
++/* The stall watch (DC only), at the two points where a stalled firmware shows first: a join whose scan stays on the
++ * access point's channel for JOIN_SCAN_STUCK_MS (a healthy scan leaves within its slot, ~100 ms), and a disconnect
++ * unconfirmed after DISCONNECT_WATCH_MS (a healthy one comes in milliseconds). 0 off, 1 log, 2 reset at once. */
++static int stall_watch = 1;
++module_param(stall_watch, int, 0644);
++MODULE_PARM_DESC(stall_watch, "Watch joins and disconnects for a stalled firmware (DC only): 0 off, 1 log, 2 reset at once");
++#define JOIN_WATCH_MS		500
++#define JOIN_SCAN_STUCK_MS	2000
++#define JOIN_WATCH_MAX_MS	30000
++#define DISCONNECT_WATCH_MS	1000
++#define SCAN_WAIT_BEACON_PROBE_RSP	3
++
++static void cmd_mgr_reset_device(struct rwnx_cmd_mgr *cmd_mgr);
++
++/* Set up at probe (aicwf_usb_probe), before any path that cancels it. */
++void join_watch_tick(struct work_struct *work)
++{
++    struct aic_usb_dev *usbdev = container_of(to_delayed_work(work), struct aic_usb_dev, join_watch_work);
++    unsigned int ms = jiffies_to_msecs(jiffies - usbdev->join_watch_since), stuck;
++    bool act = stall_watch >= 2;
++    u32 scan, sm;
++
++    if (!usbdev->join_watch_on)
++        return;
++    if (ms > JOIN_WATCH_MAX_MS) {
++        usbdev->join_watch_on = false;
++        return;
++    }
++    /* Only with nothing else queued: a read behind a waiting command would wait with it. */
++    if (usbdev->state != USB_UP_ST || usbdev->cmd_mgr.state == RWNX_CMD_MGR_STATE_CRASHED || usbdev->cmd_mgr.queue_sz)
++        goto again;
++    if (fw_read_word(usbdev, DC_SCAN_STATE, &scan) || fw_read_word(usbdev, DC_SM_STATE, &sm))
++        goto again;
++    if (!usbdev->join_watch_on)
++        return;		/* the connect ended meanwhile */
++    if ((scan & 0xff) != SCAN_WAIT_BEACON_PROBE_RSP) {
++        usbdev->join_scan_since = 0;
++        goto again;
++    }
++    if (!usbdev->join_scan_since)
++        usbdev->join_scan_since = jiffies;
++    stuck = jiffies_to_msecs(jiffies - usbdev->join_scan_since);
++    if (stuck < JOIN_SCAN_STUCK_MS)
++        goto again;
++    usbdev->join_watch_on = false;
++    printk(KERN_CRIT "aic8800: stall watch: a join's scan stuck on its channel for %u ms (SM %u)%s\n", stuck,
++           sm & 0xff, act ? ": resetting the device now" : "");
++    if (act)
++        cmd_mgr_reset_device(&usbdev->cmd_mgr);
++    return;
++again:
++    if (usbdev->join_watch_on)
++        schedule_delayed_work(&usbdev->join_watch_work, msecs_to_jiffies(JOIN_WATCH_MS));
++}
++
++/* A connect the firmware has taken (SM_CONNECT_CFM, status 0): watched until its indication. */
++void aicwf_join_watch_start(struct rwnx_hw *rwnx_hw)
++{
++    struct aic_usb_dev *usbdev = rwnx_hw->usbdev;
++
++    if (!stall_watch || !recovery_chip(usbdev))
++        return;
++    usbdev->join_watch_since = jiffies;
++    usbdev->join_scan_since = 0;
++    usbdev->join_watch_on = true;
++    mod_delayed_work(system_wq, &usbdev->join_watch_work, msecs_to_jiffies(JOIN_WATCH_MS));
++}
++
++/* At teardown, before the platform goes (aicwf_bus_deinit): the watch's reads use rwnx_hw. */
++void aicwf_join_watch_cancel(struct aic_usb_dev *usbdev)
++{
++    usbdev->join_watch_on = false;
++    cancel_delayed_work_sync(&usbdev->join_watch_work);
++}
++
++/* From the receive path too: never waits for the work, whose reads are answered on that path. */
++void aicwf_join_watch_stop(struct rwnx_hw *rwnx_hw)
++{
++    struct aic_usb_dev *usbdev = rwnx_hw->usbdev;
++
++    if (!usbdev)
++        return;
++    usbdev->join_watch_on = false;
++    cancel_delayed_work(&usbdev->join_watch_work);
++}
++
++/* A command's wait for its confirm; for SM_DISCONNECT_REQ with the stall watch on, a checkpoint at
++ * DISCONNECT_WATCH_MS. Nonzero: the confirm came (or the wait was interrupted, as before). */
++static long cmd_mgr_wait(struct aic_usb_dev *usbdev, struct rwnx_cmd *cmd, unsigned long tout)
++{
++    unsigned long first = msecs_to_jiffies(DISCONNECT_WATCH_MS), waited = jiffies;
++    bool act = stall_watch >= 2;
++    long ret;
++
++    if (cmd->id != SM_DISCONNECT_REQ || !stall_watch || !recovery_chip(usbdev) || tout <= first)
++        return wait_for_completion_killable_timeout(&cmd->complete, tout);
++    ret = wait_for_completion_killable_timeout(&cmd->complete, first);
++    if (ret)
++        return ret;
++    printk(KERN_CRIT "aic8800: stall watch: no SM_DISCONNECT_CFM in %d ms%s\n", DISCONNECT_WATCH_MS,
++           act ? ": resetting the device now" : "");
++    if (act)
++        return 0;
++    ret = wait_for_completion_killable_timeout(&cmd->complete, tout - first);
++    if (ret)
++        printk(KERN_CRIT "aic8800: stall watch: SM_DISCONNECT_CFM after %u ms: acting at %d ms would have reset a "
++               "working chip\n", jiffies_to_msecs(jiffies - waited), DISCONNECT_WATCH_MS);
++    return ret;
++}
++
+ /* The firmware stopped answering: reset the USB device, so the driver probes again and loads the firmware afresh.
+  * At most once per RESET_INTERVAL on each port, and only with an entry to keep the reboot that must follow; the
+  * commands refused meanwhile ask again. */
+@@ -585,7 +695,7 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
+         #else
+         bool idle;
+         unsigned long tout = msecs_to_jiffies(state_read ? STATE_READ_MS : RWNX_80211_CMD_TIMEOUT_MS/*AIDEN workaround* cmd_mgr->queue_sz*/);
+-        if (!wait_for_completion_killable_timeout(&cmd->complete, tout)) {
++        if (!cmd_mgr_wait(usbdev, cmd, tout)) {
+             if (state_read) {
+                 /* A state read not answered: dropped; the reset after the reads does the rest. */
+                 spin_lock_bh(&cmd_mgr->lock);
+@@ -886,6 +996,10 @@ void rwnx_cmd_mgr_quiesce(struct rwnx_cmd_mgr *cmd_mgr)
+ {
+     if (!cmd_mgr || !cmd_mgr->cmd_wq)
+         return;
++#ifdef AICWF_USB_SUPPORT
++    /* Again, as aicwf_bus_deinit() did: a connect confirmed since may have started it. None can start now. */
++    aicwf_join_watch_cancel(container_of(cmd_mgr, struct aic_usb_dev, cmd_mgr));
++#endif
+     cmd_mgr->drain(cmd_mgr);
+     flush_workqueue(cmd_mgr->cmd_wq);
+ }
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.h b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.h
+index da2b4bd..631ab7b 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.h
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.h
+@@ -115,6 +115,12 @@ struct rwnx_cmd_mgr {
+ void rwnx_cmd_mgr_init(struct rwnx_cmd_mgr *cmd_mgr);
+ void rwnx_cmd_mgr_quiesce(struct rwnx_cmd_mgr *cmd_mgr);
+ void rwnx_cmd_mgr_deinit(struct rwnx_cmd_mgr *cmd_mgr);
++struct rwnx_hw;
++void aicwf_join_watch_start(struct rwnx_hw *rwnx_hw);
++void aicwf_join_watch_stop(struct rwnx_hw *rwnx_hw);
++struct aic_usb_dev;
++void aicwf_join_watch_cancel(struct aic_usb_dev *usbdev);
++void join_watch_tick(struct work_struct *work);
+ int cmd_mgr_queue_force_defer(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd);
+ void aicwf_set_cmd_tx(void *dev, struct lmac_msg *msg, uint len);
+ void cmd_mgr_task_process(struct work_struct *work);
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c
+index 6e1e867..dc75d7b 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c
+@@ -930,6 +930,8 @@ static inline int rwnx_rx_sm_connect_ind(struct rwnx_hw *rwnx_hw,
+     //int retry_counter = 10;
+ 
+     RWNX_DBG(RWNX_FN_ENTRY_STR);
++
++    aicwf_join_watch_stop(rwnx_hw);
+ 	
+ 	if(!rwnx_vif){
+ 		AICWFDBG(LOGERROR, "%s rwnx_vif is null \r\n", __func__);
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c
+index 8ac1d2a..9b3dde9 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c
+@@ -3716,6 +3716,7 @@ int rwnx_send_sm_connect_req(struct rwnx_hw *rwnx_hw,
+ {
+     struct sm_connect_req *req;
+     int i;
++    int err;
+     u32_l flags = 0;
+     bool gval = false;
+     bool pval = false;
+@@ -3838,7 +3839,10 @@ int rwnx_send_sm_connect_req(struct rwnx_hw *rwnx_hw,
+ 		req->auth_type);
+ 
+     /* Send the SM_CONNECT_REQ message to LMAC FW */
+-    return rwnx_send_msg(rwnx_hw, req, 1, SM_CONNECT_CFM, cfm);
++    err = rwnx_send_msg(rwnx_hw, req, 1, SM_CONNECT_CFM, cfm);
++    if (!err && (!cfm || !cfm->status))
++        aicwf_join_watch_start(rwnx_hw);
++    return err;
+ 
+ invalid_param:
+     rwnx_msg_free(rwnx_hw, req);
+@@ -3853,6 +3857,8 @@ int rwnx_send_sm_disconnect_req(struct rwnx_hw *rwnx_hw,
+ 
+     RWNX_DBG(RWNX_FN_ENTRY_STR);
+ 
++    aicwf_join_watch_stop(rwnx_hw);
++
+     /* Build the SM_DISCONNECT_REQ message */
+     req = rwnx_msg_zalloc(SM_DISCONNECT_REQ, TASK_SM, DRV_TASK_ID,
+                                    sizeof(struct sm_disconnect_req));

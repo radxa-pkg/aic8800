@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NomDeTom <nomdetom@protonmail.com>
+Date: Tue, 1 Dec 2026 22:42:32 +0000
+Subject: [PATCH] usb: drop command responses until their manager is ready
+
+The receive threads start in aicwf_bus_init, before rwnx_cmd_mgr_init; the message thread could pass a command response to rwnx_rx_handle_msg while rwnx_hw was still NULL (NULL 0x2afc in rwnx_rx_handle_msg on reload). Add a msg_ready flag set right after rwnx_cmd_mgr_init and route every USB command response through a helper that drops and counts it until then. Init still completes because its own confirmations are sent after the command manager is up.
+---
+ .../drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c    | 25 ++++++++++++++++------
+ .../drivers/aic8800/aic8800_fdrv/aicwf_usb.c       |  6 +++++-
+ .../drivers/aic8800/aic8800_fdrv/aicwf_usb.h       | 12 +++++++++++
+ .../drivers/aic8800/aic8800_fdrv/rwnx_utils.c      |  5 +++++
+ 4 files changed, 41 insertions(+), 7 deletions(-)
+
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c
+index 8a0d659..8f5d815 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c
+@@ -27,6 +27,18 @@
+ #include "sdio_host.h"
+ #endif
+ 
++#ifdef AICWF_USB_SUPPORT
++/* The receive threads start in aicwf_bus_init, before rwnx_cmd_mgr_init, so a command response can
++ * arrive while rwnx_hw is still NULL. Deliver it only once the manager exists and count the rest. */
++static void aicwf_usb_rx_handle_msg(struct aic_usb_dev *usb, struct ipc_e2a_msg *msg)
++{
++	if (aicwf_usb_msg_ready(usb))
++		rwnx_rx_handle_msg(usb->rwnx_hw, msg);
++	else
++		atomic_inc(&usb->msg_dropped_notready);
++}
++#endif
++
+ #ifdef CONFIG_RX_TASKLET
+ int aicwf_tasklet_rxframes(struct aicwf_rx_priv *rx_priv);
+ #endif
+@@ -217,6 +229,7 @@ void aicwf_bus_deinit(struct device *dev)
+ 
+     /* Drop receive delivery before the platform goes away. */
+     smp_store_release(&usb->platform_ready, false);
++    smp_store_release(&usb->msg_ready, false);
+ 
+ 	aicwf_usb_cancel_all_urbs(usb);//AIDEN
+ 
+@@ -449,7 +462,7 @@ int aicwf_tasklet_rxframes(struct aicwf_rx_priv *rx_priv)
+ 				}
+ 				memcpy(msg, data, aggr_len + 4);
+ 			if((*(msg + 2) & 0x7f) == USB_TYPE_CFG_CMD_RSP)
+-					rwnx_rx_handle_msg(rx_priv->usbdev->rwnx_hw, (struct ipc_e2a_msg *)(msg + 4));
++					aicwf_usb_rx_handle_msg(rx_priv->usbdev, (struct ipc_e2a_msg *)(msg + 4));
+ 
+ 				if((*(msg + 2) & 0x7f) == USB_TYPE_CFG_DATA_CFM)
+ 					aicwf_usb_host_tx_cfm_handler(&(rx_priv->usbdev->rwnx_hw->usb_env), (u32 *)(msg + 4));
+@@ -630,7 +643,7 @@ int aicwf_process_rxframes(struct aicwf_rx_priv *rx_priv)
+                     memcpy(msg, data, aggr_len + 4);
+ 
+                     if(((*(msg + 2) & 0x7f) == USB_TYPE_CFG_CMD_RSP) && (rx_priv->usbdev->bus_if->state != (int)USB_DOWN_ST))
+-                        rwnx_rx_handle_msg(rx_priv->usbdev->rwnx_hw, (struct ipc_e2a_msg *)(msg + 4));
++                        aicwf_usb_rx_handle_msg(rx_priv->usbdev, (struct ipc_e2a_msg *)(msg + 4));
+ 
+                     if((*(msg + 2) & 0x7f) == USB_TYPE_CFG_DATA_CFM)
+                         aicwf_usb_host_tx_cfm_handler(&(rx_priv->usbdev->rwnx_hw->usb_env), (u32 *)(msg + 4));
+@@ -706,7 +719,7 @@ int aicwf_process_rxframes(struct aicwf_rx_priv *rx_priv)
+                 memcpy(msg, data, aggr_len + 4);
+ 
+                 if(((*(msg + 2) & 0x7f) == USB_TYPE_CFG_CMD_RSP) && (rx_priv->usbdev->bus_if->state != (int)USB_DOWN_ST))
+-                    rwnx_rx_handle_msg(rx_priv->usbdev->rwnx_hw, (struct ipc_e2a_msg *)(msg + 4));
++                    aicwf_usb_rx_handle_msg(rx_priv->usbdev, (struct ipc_e2a_msg *)(msg + 4));
+ 
+                 if((*(msg + 2) & 0x7f) == USB_TYPE_CFG_DATA_CFM)
+                     aicwf_usb_host_tx_cfm_handler(&(rx_priv->usbdev->rwnx_hw->usb_env), (u32 *)(msg + 4));
+@@ -795,7 +808,7 @@ int aicwf_process_rxframes(struct aicwf_rx_priv *rx_priv)
+                     memcpy(msg, data, aggr_len + 4);
+ 
+                     if(((*(msg + 2) & 0x7f) == USB_TYPE_CFG_CMD_RSP) && (rx_priv->usbdev->bus_if->state != (int)USB_DOWN_ST))
+-                        rwnx_rx_handle_msg(rx_priv->usbdev->rwnx_hw, (struct ipc_e2a_msg *)(msg + 4));
++                        aicwf_usb_rx_handle_msg(rx_priv->usbdev, (struct ipc_e2a_msg *)(msg + 4));
+ 
+                     if((*(msg + 2) & 0x7f) == USB_TYPE_CFG_DATA_CFM)
+                         aicwf_usb_host_tx_cfm_handler(&(rx_priv->usbdev->rwnx_hw->usb_env), (u32 *)(msg + 4));
+@@ -859,7 +872,7 @@ int aicwf_process_rxframes(struct aicwf_rx_priv *rx_priv)
+                 memcpy(msg, data, aggr_len + 4);
+ 
+                 if(((*(msg + 2) & 0x7f) == USB_TYPE_CFG_CMD_RSP) && (rx_priv->usbdev->bus_if->state != (int)USB_DOWN_ST))
+-                    rwnx_rx_handle_msg(rx_priv->usbdev->rwnx_hw, (struct ipc_e2a_msg *)(msg + 4));
++                    aicwf_usb_rx_handle_msg(rx_priv->usbdev, (struct ipc_e2a_msg *)(msg + 4));
+ 
+                 if((*(msg + 2) & 0x7f) == USB_TYPE_CFG_DATA_CFM)
+                     aicwf_usb_host_tx_cfm_handler(&(rx_priv->usbdev->rwnx_hw->usb_env), (u32 *)(msg + 4));
+@@ -957,7 +970,7 @@ int aicwf_process_msg_rxframes(struct aicwf_rx_priv *rx_priv)
+             memcpy(msg, data, aggr_len + 4);
+ 
+             if(((*(msg + 2) & 0x7f) == USB_TYPE_CFG_CMD_RSP) && (rx_priv->usbdev->bus_if->state != (int)USB_DOWN_ST))
+-                rwnx_rx_handle_msg(rx_priv->usbdev->rwnx_hw, (struct ipc_e2a_msg *)(msg + 4));
++                aicwf_usb_rx_handle_msg(rx_priv->usbdev, (struct ipc_e2a_msg *)(msg + 4));
+ 
+             if((*(msg + 2) & 0x7f) == USB_TYPE_CFG_DATA_CFM)
+                 aicwf_usb_host_tx_cfm_handler(&(rx_priv->usbdev->rwnx_hw->usb_env), (u32 *)(msg + 4));
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
+index e0fe2cd..5182fac 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
+@@ -2501,6 +2501,8 @@ static int aicwf_usb_probe(struct usb_interface *intf, const struct usb_device_i
+ 
+     smp_store_release(&usb_dev->platform_ready, false);
+     atomic_set(&usb_dev->rx_dropped_notready, 0);
++    smp_store_release(&usb_dev->msg_ready, false);
++    atomic_set(&usb_dev->msg_dropped_notready, 0);
+     ret = aicwf_bus_init(0, dev);
+     if (ret < 0) {
+         AICWFDBG(LOGERROR, "aicwf_bus_init err %d\n", ret);
+@@ -2693,8 +2695,10 @@ void aicwf_usb_exit(void)
+     int retry = 5;
+     AICWFDBG(LOGINFO, "%s Enter\r\n", __func__);
+ 
+-    if (g_rwnx_plat && g_rwnx_plat->usbdev)
++    if (g_rwnx_plat && g_rwnx_plat->usbdev) {
+         smp_store_release(&g_rwnx_plat->usbdev->platform_ready, false);
++        smp_store_release(&g_rwnx_plat->usbdev->msg_ready, false);
++    }
+ 
+     AICWFDBG(LOGDEBUG, "%s in_interrupt:%d in_softirq:%d in_atomic:%d\r\n", __func__, (int)in_interrupt(), (int)in_softirq(), (int)in_atomic());
+ 
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.h b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.h
+index e4041ec..6a2795e 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.h
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.h
+@@ -192,6 +192,10 @@ struct aic_usb_dev {
+ 	 * then, because rwnx_hw is assigned before the vifs exist. Cleared before the platform goes. */
+ 	bool platform_ready;
+ 	atomic_t rx_dropped_notready;
++	/* Set only after rwnx_cmd_mgr_init has initialised the command manager; the message thread
++	 * starts earlier, so a command response before then is dropped and counted. */
++	bool msg_ready;
++	atomic_t msg_dropped_notready;
+ 	u16 chipid;
+     bool tbusy;
+ };
+@@ -204,6 +208,14 @@ static inline bool aicwf_usb_platform_ready(struct aic_usb_dev *usb)
+ 	return usb->rwnx_hw != NULL;
+ }
+ 
++/* Command responses may be delivered only once the command manager exists. */
++static inline bool aicwf_usb_msg_ready(struct aic_usb_dev *usb)
++{
++	if (!usb || !smp_load_acquire(&usb->msg_ready))
++		return false;
++	return usb->rwnx_hw != NULL;
++}
++
+ extern void aicwf_usb_exit(void);
+ extern void aicwf_usb_register(void);
+ extern void aicwf_usb_tx_flowctrl(struct rwnx_hw *rwnx_hw, bool state);
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_utils.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_utils.c
+index c78e58e..b78d19a 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_utils.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_utils.c
+@@ -29,6 +29,11 @@ int rwnx_init_aic(struct rwnx_hw *rwnx_hw)
+ 	aicwf_usb_host_init(&(rwnx_hw->usb_env), NULL, NULL, rwnx_hw);
+ #endif
+     rwnx_cmd_mgr_init(rwnx_hw->cmd_mgr);
++#ifndef AICWF_SDIO_SUPPORT
++    /* The message thread starts before this; let command responses through now, because the rest
++     * of rwnx_platform_init sends its commands (and waits for them) only after this point. */
++    smp_store_release(&rwnx_hw->usbdev->msg_ready, true);
++#endif
+ 
+ 	testmode = get_testmode();
+ 	memset(aic_fw_path, 0, 200);

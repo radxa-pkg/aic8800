@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NomDeTom <nomdetom@protonmail.com>
+Date: Sat, 26 Dec 2026 02:46:15 +0000
+Subject: [PATCH] usb: stop the command worker after a failed probe too
+
+The worker, and the state reads it now makes, use rwnx_hw and its wakeup sources, which a failed probe frees. Refuse new commands, drain the queue and flush the worker before that, as the teardown does.
+---
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
+index 1bbf8ca..fde1f1d 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
+@@ -9569,6 +9569,7 @@ err_register_wiphy:
+ err_lmac_reqs:
+     AICWFDBG(LOGERROR, "err_lmac_reqs\n");
+ err_cache:
++    rwnx_cmd_mgr_quiesce(rwnx_hw->cmd_mgr);
+ #ifdef AICWF_USB_SUPPORT
+     aicwf_usb_stop_rx(rwnx_hw->usbdev);
+ #endif
