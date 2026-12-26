@@ -1,0 +1,95 @@
+From: Paulo José Rolim Braga Filho <paulojjj@users.noreply.github.com>
+Subject: [PATCH] usb: free transmit buffers that are not sent
+
+After a failed usb_submit_urb(), and for buffers left in the post list,
+the aligned copy was not freed. A cfm frame was passed to
+dev_kfree_skb(), but it is the driver's own copy of the frame, not an
+sk_buff. Free the buffer with the same helper as the normal completion.
+---
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
+index 775db9f..1d6564d 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
+@@ -211,37 +211,35 @@ static void usb_txc_sta_flowctrl(struct aicwf_usb_buf *usb_buf, struct aic_usb_d
+ #endif
+ }
+ 
++/* Free what a transmit buffer holds, whether it was sent or not */
++static void aicwf_usb_tx_free_data(struct aicwf_usb_buf *usb_buf)
++{
++#ifdef CONFIG_USB_ALIGN_DATA
++    kfree(usb_buf->usb_align_data);
++    usb_buf->usb_align_data = NULL;
++#endif
++#ifndef CONFIG_USB_TX_AGGR
++    /* with cfm, skb is not an sk_buff but the driver's own copy of the frame */
++    if (usb_buf->cfm == false)
++        dev_kfree_skb_any(usb_buf->skb);
++    #if !defined CONFIG_USB_NO_TRANS_DMA_MAP
++    else
++        kfree(usb_buf->skb);
++    #endif
++    usb_buf->skb = NULL;
++#endif
++}
++
+ static void aicwf_usb_tx_complete(struct urb *urb)
+ {
+     unsigned long flags;
+     struct aicwf_usb_buf *usb_buf = (struct aicwf_usb_buf *) urb->context;
+     struct aic_usb_dev *usb_dev = usb_buf->usbdev;
+-    #ifndef CONFIG_USB_TX_AGGR
+-    struct sk_buff *skb;
+-    #endif
+ 
+ 	usb_txc_sta_flowctrl(usb_buf, usb_dev);
+ 
+-#ifdef CONFIG_USB_ALIGN_DATA
+-	if(usb_buf->usb_align_data) {
+-		kfree(usb_buf->usb_align_data);
+-        usb_buf->usb_align_data = NULL;
+-	}
+-#endif
+-#ifndef CONFIG_USB_TX_AGGR
+-    if (usb_buf->cfm == false) {
+-        skb = usb_buf->skb;
+-        dev_kfree_skb_any(skb);
+-    }
+-    #if !defined CONFIG_USB_NO_TRANS_DMA_MAP
+-    else {
+-        u8 *buf;
+-        buf = (u8 *)usb_buf->skb;
+-        kfree(buf);
+-    }
+-    #endif
+-    usb_buf->skb = NULL;
+-#else
++    aicwf_usb_tx_free_data(usb_buf);
++#ifdef CONFIG_USB_TX_AGGR
+     AICWFDBG(LOGDEBUG,"tx com %d\n", usb_buf->aggr_cnt);
+     usb_buf->aggr_cnt = 0;
+ #endif//CONFIG_USB_TX_AGGR
+@@ -947,12 +945,7 @@ static void aicwf_usb_tx_prepare(struct aic_usb_dev *usb_dev)
+     while(!list_empty(&usb_dev->tx_post_list)){
+         usb_buf = aicwf_usb_tx_dequeue(usb_dev, &usb_dev->tx_post_list,
+             &usb_dev->tx_post_count, &usb_dev->tx_post_lock);
+-        #ifndef CONFIG_USB_TX_AGGR
+-        if(usb_buf->skb) {
+-            dev_kfree_skb(usb_buf->skb);
+-            usb_buf->skb = NULL;
+-        }
+-        #endif
++        aicwf_usb_tx_free_data(usb_buf);
+         aicwf_usb_tx_queue(usb_dev, &usb_dev->tx_free_list, usb_buf,
+                 &usb_dev->tx_free_count, &usb_dev->tx_free_lock);
+     }
+@@ -1188,8 +1181,7 @@ static void aicwf_usb_tx_process(struct aic_usb_dev *usb_dev)
+ #ifndef CONFIG_USB_TX_AGGR
+ fail:
+         usb_txc_sta_flowctrl(usb_buf, usb_dev);
+-        dev_kfree_skb(usb_buf->skb);
+-        usb_buf->skb = NULL;
++        aicwf_usb_tx_free_data(usb_buf);
+         aicwf_usb_tx_queue(usb_dev, &usb_dev->tx_free_list, usb_buf,
+                     &usb_dev->tx_free_count, &usb_dev->tx_free_lock);
+ #endif
