@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NomDeTom <nomdetom@protonmail.com>
+Date: Wed, 23 Dec 2026 12:53:42 +0000
+Subject: [PATCH] usb: receive whole packets only while loading firmware
+
+aic_load_fw asked for skb_tailroom() bytes per bulk IN, 3776 on a board
+with 4 KiB slabs. dwc2 programs whole packets for IN transfers, so a full
+read ran up to 320 bytes past the buffer, over skb_shared_info and into
+the next allocation. A D80 still running its Wi-Fi firmware at a module
+reload sends enough data to hit it, and the kernel faults in put_page().
+
+Round the length down to a multiple of 1024: whole packets at high speed
+and at SuperSpeed.
+---
+ src/USB/driver_fw/drivers/aic8800/aic_load_fw/aicwf_usb.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic_load_fw/aicwf_usb.c b/src/USB/driver_fw/drivers/aic8800/aic_load_fw/aicwf_usb.c
+index d5dbcd4..1395e48 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic_load_fw/aicwf_usb.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic_load_fw/aicwf_usb.c
+@@ -204,10 +204,11 @@ static int aicwf_usb_submit_rx_urb(struct aic_usb_dev *usb_dev,
+ 
+     usb_buf->skb = skb;
+ 
++    /* Whole packets only (512 or 1024 bytes): some host controllers (dwc2) write the last one in full, past the end. */
+     usb_fill_bulk_urb(usb_buf->urb,
+         usb_dev->udev,
+         usb_dev->bulk_in_pipe,
+-        skb->data, skb_tailroom(skb), aicwf_usb_rx_complete, usb_buf);
++        skb->data, round_down(skb_tailroom(skb), 1024), aicwf_usb_rx_complete, usb_buf);
+ 
+     usb_buf->usbdev = usb_dev;
+ 

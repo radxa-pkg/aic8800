@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shen Mintao <cx330.shen@autocore.ai>
+Date: Fri, 18 Dec 2026 15:31:58 +0900
+Subject: [PATCH] usb: skip loader teardown when its RX allocation fails
+
+The probe publishes bus_if before allocating RX state. If allocation fails, neither the bus nor the RX queue has been initialized. Clear the published pointer and free the bus structure directly, returning -ENOMEM. This complements shenmintao/aic8800d80#183 without changing normal disconnect.
+---
+ src/USB/driver_fw/drivers/aic8800/aic_load_fw/aicwf_usb.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic_load_fw/aicwf_usb.c b/src/USB/driver_fw/drivers/aic8800/aic_load_fw/aicwf_usb.c
+index 9ff24e0..d5dbcd4 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic_load_fw/aicwf_usb.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic_load_fw/aicwf_usb.c
+@@ -1735,8 +1735,8 @@ static int aicwf_usb_probe(struct usb_interface *intf, const struct usb_device_i
+     rx_priv = aicwf_rx_init(usb_dev);
+     if(!rx_priv) {
+         txrx_err("rx init failed\n");
+-        ret = -1;
+-        goto out_free_bus;
++        ret = -ENOMEM;
++        goto out_free_bus_if;
+     }
+     usb_dev->rx_priv = rx_priv;
+ 
+@@ -1785,6 +1785,8 @@ static int aicwf_usb_probe(struct usb_interface *intf, const struct usb_device_i
+ out_free_bus:
+ 	aicwf_bus_deinit(dev);
+ 	aicwf_rx_deinit(usb_dev->rx_priv);
++out_free_bus_if:
++    dev_set_drvdata(dev, NULL);
+     kfree(bus_if);
+ out_free_usb:
+     aicwf_usb_deinit(usb_dev);
