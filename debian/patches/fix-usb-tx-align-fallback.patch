@@ -1,0 +1,20 @@
+From: Paulo José Rolim Braga Filho <paulojjj@users.noreply.github.com>
+Subject: [PATCH] usb: send the original buffer if the aligned copy fails
+
+If kmalloc() of the aligned copy failed, the URB was filled with an
+uninitialised pointer. Send the original buffer instead.
+---
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
+index 0548771..775db9f 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
+@@ -1822,6 +1822,9 @@ static int aicwf_usb_bus_txdata(struct device *dev, struct sk_buff *skb)
+             align = ((unsigned long)(usb_buf->usb_align_data)) & (align_param - 1);
+             buf_align = usb_buf->usb_align_data + (align_param - align);
+             memcpy(buf_align, buf, buf_len);
++        } else {
++            /* send it unaligned, as without CONFIG_USB_ALIGN_DATA */
++            buf_align = buf;
+         }
+     } else {
+         buf_align = buf;
