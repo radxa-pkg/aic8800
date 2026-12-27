@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NomDeTom <nomdetom@protonmail.com>
+Date: Sun, 27 Dec 2026 01:28:01 +0000
+Subject: [PATCH] usb: offer the station dump without mesh support
+
+dump_station was only set in rwnx_enable_mesh(), so with mesh=0, or a firmware without mesh, `iw dev <iface> station dump` was refused and NetworkManager had no speed. It now sits next to get_station in the table; get_station was already there, so setting both again for mesh is dropped.
+---
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
+index 903a74c..d0db769 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
+@@ -6663,6 +6663,7 @@ static struct cfg80211_ops rwnx_cfg80211_ops = {
+     .get_tx_power = rwnx_cfg80211_get_tx_power,
+     .set_power_mgmt = rwnx_cfg80211_set_power_mgmt,
+     .get_station = rwnx_cfg80211_get_station,
++    .dump_station = rwnx_cfg80211_dump_station,
+     .remain_on_channel = rwnx_cfg80211_remain_on_channel,
+     .cancel_remain_on_channel = rwnx_cfg80211_cancel_remain_on_channel,
+     .dump_survey = rwnx_cfg80211_dump_survey,
+@@ -6781,8 +6782,6 @@ static void rwnx_enable_mesh(struct rwnx_hw *rwnx_hw)
+     if (!rwnx_mod_params.mesh)
+         return;
+ 
+-    rwnx_cfg80211_ops.get_station = rwnx_cfg80211_get_station;
+-    rwnx_cfg80211_ops.dump_station = rwnx_cfg80211_dump_station;
+     rwnx_cfg80211_ops.add_mpath = rwnx_cfg80211_add_mpath;
+     rwnx_cfg80211_ops.del_mpath = rwnx_cfg80211_del_mpath;
+     rwnx_cfg80211_ops.change_mpath = rwnx_cfg80211_change_mpath;
