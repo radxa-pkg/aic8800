@@ -1,0 +1,138 @@
+Description: Defer SDIO channel updates while the bus is suspended
+ cfg80211 can restore regulatory settings from disconnect_work after
+ SDIO suspend. A firmware request then times out with the TX and RX
+ threads paused. Cache the latest country code under RTNL and rebuild
+ the channel table once the bus resumes.
+Forwarded: no
+
+diff --git a/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_sdio.c b/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_sdio.c
+index 417e5ed..032ef52 100644
+--- a/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_sdio.c
++++ b/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_sdio.c
+@@ -6,6 +6,7 @@
+  * Copyright (C) AICSemi 2018-2020
+  */
+ #include <linux/interrupt.h>
++#include <linux/rtnetlink.h>
+ #include <linux/completion.h>
+ #include <linux/mmc/sdio.h>
+ #include <linux/mmc/sdio_ids.h>
+@@ -1079,9 +1080,6 @@ static int aicwf_sdio_suspend(struct device *dev)
+ 		sdio_release_host(sdiodev->func);
+ 	}
+ #endif
+-    atomic_set(&sdiodev->is_bus_suspend, 1);
+-//    smp_mb();
+-
+ #if defined(CONFIG_AUTO_POWERSAVE)
+     if(aicwf_wakeup_lock_status(sdiodev->rwnx_hw)) {
+         printk("%s ws active dont suspend", __func__);
+@@ -1102,6 +1100,11 @@ static int aicwf_sdio_suspend(struct device *dev)
+     }
+ #endif
+ 
++	/* Finish any in-flight regulatory update before stopping SDIO. */
++	rtnl_lock();
++	atomic_set(&sdiodev->is_bus_suspend, 1);
++	rtnl_unlock();
++
+ 	sdio_dbg("%s exit\n", __func__);
+ 
+ 	return 0;
+@@ -1126,10 +1129,6 @@ static int aicwf_sdio_resume(struct device *dev)
+ //	rwnx_disable_hostwake_irq();
+ //#endif
+ 	//dev_pm_clear_wake_irq(dev);
+-	list_for_each_entry_safe(rwnx_vif, tmp, &sdiodev->rwnx_hw->vifs, list) {
+-		if (rwnx_vif->ndev)
+-			netif_device_attach(rwnx_vif->ndev);
+-	}
+ 
+ 	#if defined(CONFIG_SDIO_PWRCTRL)
+ 	aicwf_sdio_pwr_stctl(sdiodev, SDIO_ACTIVE_ST);
+@@ -1163,8 +1162,22 @@ static int aicwf_sdio_resume(struct device *dev)
+ 		sdio_release_host(sdiodev->func);
+ 	}
+ #endif
+-    atomic_set(&sdiodev->is_bus_suspend, 0);
+-//    smp_mb();
++	rtnl_lock();
++	atomic_set(&sdiodev->is_bus_suspend, 0);
++#ifdef CONFIG_RWNX_FULLMAC
++	if (sdiodev->chan_config_pending) {
++		sdiodev->chan_config_pending = false;
++		if (rwnx_send_me_chan_config_req(sdiodev->rwnx_hw,
++						 sdiodev->pending_alpha2))
++			sdio_err("channel update failed on resume\n");
++	}
++#endif
++	list_for_each_entry_safe(rwnx_vif, tmp, &sdiodev->rwnx_hw->vifs, list) {
++		if (rwnx_vif->ndev)
++			netif_device_attach(rwnx_vif->ndev);
++	}
++	rtnl_unlock();
++
+ 	#ifdef CONFIG_WIFI_SUSPEND_FOR_LINUX
+ 	rwnx_set_wifi_suspend('0');
+ 	#endif//CONFIG_WIFI_SUSPEND_FOR_LINUX
+diff --git a/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_sdio.h b/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_sdio.h
+index 2667848..f0e29cf 100644
+--- a/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_sdio.h
++++ b/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_sdio.h
+@@ -157,6 +157,11 @@ struct aic_sdio_dev {
+ 	spinlock_t wslock;//AIDEN test
+ 	bool oob_enable;
+     atomic_t is_bus_suspend;
++#ifdef CONFIG_RWNX_FULLMAC
++	/* Regulatory notifications and PM transitions serialize on RTNL. */
++	bool chan_config_pending;
++	char pending_alpha2[3];
++#endif
+ 
+ #ifdef CONFIG_TEMP_CONTROL
+ 	spinlock_t tx_flow_lock;
+diff --git a/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c b/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c
+index 6db0c25..828cdf4 100644
+--- a/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c
++++ b/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/rwnx_main.c
+@@ -5656,6 +5656,22 @@ static void rwnx_set_vers(struct rwnx_hw *rwnx_hw)
+ 			 (vers & (0xff <<  8)) >>  8, (vers & (0xff <<  0)) >>  0);
+ }
+ 
++/* cfg80211 calls the regulatory notifier with RTNL held. */
++static void rwnx_update_channels(struct rwnx_hw *hw, char *alpha2)
++{
++	struct aic_sdio_dev *sdio = hw->sdiodev;
++
++	if (atomic_read(&sdio->is_bus_suspend)) {
++		/* Keep the latest domain, not a pointer into the request. */
++		memcpy(sdio->pending_alpha2, alpha2, 2);
++		sdio->pending_alpha2[2] = '\0';
++		sdio->chan_config_pending = true;
++		return;
++	}
++
++	rwnx_send_me_chan_config_req(hw, alpha2);
++}
++
+ static void rwnx_reg_notifier(struct wiphy *wiphy,
+ 							  struct regulatory_request *request)
+ {
+@@ -5692,7 +5708,7 @@ static void rwnx_reg_notifier(struct wiphy *wiphy,
+ 		rwnx_hw->last_time = now;
+ 
+ 		if (testmode == 0)
+-			rwnx_send_me_chan_config_req(rwnx_hw, &request->alpha2[0]);
++			rwnx_update_channels(rwnx_hw, request->alpha2);
+ 	}
+ 
+ 	// For now trust all initiator
+@@ -5709,7 +5725,7 @@ static void rwnx_reg_notifier(struct wiphy *wiphy,
+ 		rwnx_hw->sdiodev->chipid == PRODUCT_ID_AIC8800D80N ||
+ 		rwnx_hw->sdiodev->chipid == PRODUCT_ID_AIC8800D80WN ||
+ 		rwnx_hw->sdiodev->chipid == PRODUCT_ID_AIC8800D80X2) && testmode == 0)){
+-			rwnx_send_me_chan_config_req(rwnx_hw, &request->alpha2[0]);
++			rwnx_update_channels(rwnx_hw, request->alpha2);
+ 		}
+ }
+ 
