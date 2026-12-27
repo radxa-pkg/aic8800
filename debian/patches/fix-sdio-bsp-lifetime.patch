@@ -1,0 +1,118 @@
+Description: Pair BSP SDIO registration with teardown on all platforms
+ Track registration separately from probe state. Unregister on timeout
+ and module exit. Clear references to released probe data.
+Forwarded: no
+
+diff --git a/src/SDIO/driver_fw/driver/aic8800/aic8800_bsp/aic_bsp_main.c b/src/SDIO/driver_fw/driver/aic8800/aic8800_bsp/aic_bsp_main.c
+index 9a36d28..e8c1d98 100644
+--- a/src/SDIO/driver_fw/driver/aic8800/aic8800_bsp/aic_bsp_main.c
++++ b/src/SDIO/driver_fw/driver/aic8800/aic8800_bsp/aic_bsp_main.c
+@@ -448,16 +448,11 @@ static int __init aicbsp_init(void)
+ }
+ 
+ void aicbsp_sdio_exit(void);
+-extern struct aic_sdio_dev *aicbsp_sdiodev;
+ 
+ static void __exit aicbsp_exit(void)
+ {
+-#if defined CONFIG_PLATFORM_ROCKCHIP || defined CONFIG_PLATFORM_ROCKCHIP2
+-    if(aicbsp_sdiodev){
+-    	aicbsp_sdio_exit();
+-    }
+-#endif
+ 	sysfs_remove_group(&(aicbsp_pdev->dev.kobj), &aicbsp_attribute_group);
++	aicbsp_sdio_exit();
+ 	platform_device_del(aicbsp_pdev);
+ 	platform_device_put(aicbsp_pdev);
+ 	platform_driver_unregister(&aicbsp_driver);
+diff --git a/src/SDIO/driver_fw/driver/aic8800/aic8800_bsp/aicsdio.c b/src/SDIO/driver_fw/driver/aic8800/aic8800_bsp/aicsdio.c
+index c873db9..95ee7f8 100644
+--- a/src/SDIO/driver_fw/driver/aic8800/aic8800_bsp/aicsdio.c
++++ b/src/SDIO/driver_fw/driver/aic8800/aic8800_bsp/aicsdio.c
+@@ -53,6 +53,8 @@ extern struct semaphore aicbsp_probe_semaphore;
+ static const struct sdio_device_id aicbsp_sdmmc_ids[];
+ static bool aicbsp_load_fw_in_fdrv = false;
+ static bool fdrv_no_reg_sdio = false;
++/* Registration can outlive a failed probe or a removed card. */
++static bool aicbsp_sdio_registered;
+ 
+ #define FW_PATH_MAX 200
+ 
+@@ -394,6 +396,7 @@ static int aicbsp_sdio_probe(struct sdio_func *func,
+ 
+ 	if (aicwf_sdio_bus_init(sdiodev) == NULL) {
+ 		sdio_err("sdio bus init err\r\n");
++		err = -EIO;
+ 		goto fail;
+ 	}
+ 
+@@ -405,6 +408,9 @@ static int aicbsp_sdio_probe(struct sdio_func *func,
+ fail:
+ 	aicwf_sdio_func_deinit(sdiodev);
+ 	dev_set_drvdata(&func->dev, NULL);
++	if (sdiodev->func_msg)
++		dev_set_drvdata(&sdiodev->func_msg->dev, NULL);
++	aicbsp_sdiodev = NULL;
+ 	kfree(sdiodev);
+ 	kfree(bus_if);
+ 	return err;
+@@ -446,7 +452,11 @@ static void aicbsp_sdio_remove(struct sdio_func *func)
+ 	aicwf_sdio_release(sdiodev);
+ 	aicwf_sdio_func_deinit(sdiodev);
+ 
+-	dev_set_drvdata(&sdiodev->func->dev, NULL);
++	if (dev_get_drvdata(&sdiodev->func->dev) == bus_if)
++		dev_set_drvdata(&sdiodev->func->dev, NULL);
++	if (sdiodev->func_msg && dev_get_drvdata(&sdiodev->func_msg->dev) == bus_if)
++		dev_set_drvdata(&sdiodev->func_msg->dev, NULL);
++	aicbsp_sdiodev = NULL;
+ 	kfree(sdiodev);
+ 
+ done:
+@@ -642,26 +652,37 @@ static void aicbsp_platform_power_off(void)
+ }
+ 
+ 
++/* Power transitions are serialized by aicbsp_power_lock. */
+ int aicbsp_sdio_init(void)
+ {
++	int ret;
+ 
+-	if (sdio_register_driver(&aicbsp_sdio_driver)) {
+-		return -1;
+-	} else {
+-		//may add mmc_rescan here
+-	}
+-	if (down_timeout(&aicbsp_probe_semaphore, msecs_to_jiffies(2000)) != 0){
+-		printk("%s aicbsp_sdio_probe fail\r\n", __func__);
+-		return -1;
++	if (aicbsp_sdio_registered)
++		return -EBUSY;
++
++	sema_init(&aicbsp_probe_semaphore, 0);
++	ret = sdio_register_driver(&aicbsp_sdio_driver);
++	if (ret)
++		return ret;
++
++	aicbsp_sdio_registered = true;
++	if (down_timeout(&aicbsp_probe_semaphore, msecs_to_jiffies(2000)) ||
++	    !aicbsp_sdiodev) {
++		sdio_err("SDIO probe failed\n");
++		aicbsp_sdio_exit();
++		return -ENODEV;
+ 	}
+ 
+-	
+ 	return 0;
+ }
+ 
+ void aicbsp_sdio_exit(void)
+ {
++	if (!aicbsp_sdio_registered)
++		return;
++
+ 	sdio_unregister_driver(&aicbsp_sdio_driver);
++	aicbsp_sdio_registered = false;
+ }
+ 
+ void aicbsp_sdio_release(struct aic_sdio_dev *sdiodev)

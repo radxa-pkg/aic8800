@@ -1,0 +1,96 @@
+Description: Wait briefly for a free buffer in the threaded SDIO RX path
+ Avoid repeated empty-pool interrupts under sustained RX. Keep the wait
+ bounded while the host is claimed. Balance the pending count on errors.
+Forwarded: no
+
+diff --git a/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_rx_prealloc.c b/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_rx_prealloc.c
+index 59502b8..52c650e 100644
+--- a/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_rx_prealloc.c
++++ b/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_rx_prealloc.c
+@@ -47,6 +47,7 @@ void aicwf_prealloc_rxbuff_free(struct rx_buff *rxbuff, spinlock_t *lock)
+ 	list_add_tail(&rxbuff->queue, &aic_rx_buff_list.rxbuff_list);
+ 	atomic_inc(&aic_rx_buff_list.rxbuff_list_len);
+     spin_unlock_irqrestore(lock, flags);
++    wake_up(&aic_rx_buff_list.available);
+ }
+ 
+ int aicwf_prealloc_init()
+@@ -56,6 +57,8 @@ int aicwf_prealloc_init()
+ 
+     printk("%s enter\n", __func__);
+     INIT_LIST_HEAD(&aic_rx_buff_list.rxbuff_list);
++    atomic_set(&aic_rx_buff_list.rxbuff_list_len, 0);
++    init_waitqueue_head(&aic_rx_buff_list.available);
+     
+ 	for (i = 0 ; i < aic_rxbuff_num_max ; i++) {
+         rxbuff = kzalloc(sizeof(struct rx_buff), GFP_KERNEL);
+diff --git a/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_rx_prealloc.h b/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_rx_prealloc.h
+index 64a494a..bced217 100644
+--- a/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_rx_prealloc.h
++++ b/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_rx_prealloc.h
+@@ -2,6 +2,7 @@
+ #define _AICWF_RX_PREALLOC_H_
+ 
+ #ifdef CONFIG_PREALLOC_RX_SKB
++#include <linux/wait.h>
+ struct rx_buff {
+     struct list_head queue;
+     unsigned char *data;
+@@ -14,6 +15,7 @@ struct rx_buff {
+ struct aicwf_rx_buff_list {
+     struct list_head rxbuff_list;
+     atomic_t rxbuff_list_len;
++    wait_queue_head_t available;
+ };
+ 
+ struct rx_buff *aicwf_prealloc_rxbuff_alloc(spinlock_t *lock);
+diff --git a/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_sdio.c b/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_sdio.c
+index f1a337a..417e5ed 100644
+--- a/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_sdio.c
++++ b/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_sdio.c
+@@ -2846,9 +2846,8 @@ static void aicwf_sdio_enq_rxpkt(struct aic_sdio_dev *sdiodev, struct sk_buff *p
+ 		return;
+ 	}
+ 	#endif
+-	spin_unlock_irqrestore(&rx_priv->rxqlock, flags);
+-
+ 	atomic_inc(&rx_priv->rx_cnt);
++	spin_unlock_irqrestore(&rx_priv->rxqlock, flags);
+ }
+ 
+ 
+@@ -2884,8 +2883,17 @@ void aicwf_sdio_hal_irqhandler(struct sdio_func *func)
+ 	}
+ 
+ #ifdef CONFIG_PREALLOC_RX_SKB
+-	if (list_empty(&aic_rx_buff_list.rxbuff_list)) {
+-		printk("%s %d, rxbuff list is empty\n", __func__, __LINE__);
++	/*
++	 * The SDIO IRQ thread holds the host. Give the RX worker at most
++	 * one tick to return a buffer. OOB can run in the RX worker itself.
++	 */
++#ifndef CONFIG_OOB
++	if (!wait_event_timeout(aic_rx_buff_list.available,
++				atomic_read(&aic_rx_buff_list.rxbuff_list_len) > 0, 1)) {
++#else
++	if (!atomic_read(&aic_rx_buff_list.rxbuff_list_len)) {
++#endif
++		pr_warn_ratelimited("%s: no RX buffer available\n", __func__);
+ 		rwnx_wakeup_unlock(sdiodev->rwnx_hw->ws_irqrx);
+ 		return;
+ 	}
+diff --git a/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_txrxif.c b/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_txrxif.c
+index 555a8de..41c36e1 100644
+--- a/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_txrxif.c
++++ b/src/SDIO/driver_fw/driver/aic8800/aic8800_fdrv/aicwf_txrxif.c
+@@ -344,8 +344,8 @@ int aicwf_process_rxframes(struct aicwf_rx_priv *rx_priv)
+ 				msg = kmalloc(aggr_len+4, GFP_KERNEL);
+ 				if (msg == NULL) {
+ 					txrx_err("no more space for msg!\n");
+-					aicwf_prealloc_rxbuff_free(buffer, &rx_priv->rxbuff_lock);
+-					return -EBADE;
++					/* Release the buffer and balance rx_cnt below. */
++					break;
+ 				}
+ 
+ 				memcpy(msg, data, aggr_len + 4);
