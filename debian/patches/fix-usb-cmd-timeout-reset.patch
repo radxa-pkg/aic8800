@@ -14,17 +14,18 @@ the next probe is kept until a probe uses it or the device disconnects.
 recoveries and recovered_at in sysfs report the resets.
 
 No reset is asked for when the chip has left the bus by itself, as it comes
-back clean, or during a probe, where the USB core would skip it. In testing, a
-USB reset did not bring back a chip that stopped answering during a probe.
+back clean, while the driver is unloading, or while the interface is being bound
+or unbound, where the USB core would skip it. In testing, a USB reset did not
+bring back a chip that stopped answering during a probe.
 
 Other chips are not reset: the recovery has only been tested on the DC.
 ---
  .../drivers/aic8800/aic8800_fdrv/aicwf_usb.c       |   8 +
  .../drivers/aic8800/aic8800_fdrv/aicwf_usb.h       |   1 +
- .../drivers/aic8800/aic8800_fdrv/rwnx_cmds.c       | 170 ++++++++++++++++++++-
+ .../drivers/aic8800/aic8800_fdrv/rwnx_cmds.c       | 175 ++++++++++++++++++++-
  .../drivers/aic8800/aic8800_fdrv/rwnx_cmds.h       |   6 +
  .../drivers/aic8800/aic8800_fdrv/rwnx_main.c       |  11 ++
- 5 files changed, 193 insertions(+), 3 deletions(-)
+ 5 files changed, 198 insertions(+), 3 deletions(-)
 
 diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
 index 4343d2c..16b40ce 100644
@@ -65,10 +66,10 @@ index f0ed13f..ba626af 100644
      struct aicwf_rx_priv* rx_priv;
      enum aicwf_usb_state state;
 diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
-index 4fa1e1e..195499d 100644
+index 4fa1e1e..26e3798 100644
 --- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
 +++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
-@@ -39,6 +39,156 @@ static void cmd_dump(const struct rwnx_cmd *cmd)
+@@ -39,6 +39,161 @@ static void cmd_dump(const struct rwnx_cmd *cmd)
             cmd->reqid, cmd->reqid != (lmac_msg_id_t)-1 ? RWNX_ID2STR(cmd->reqid) : "none");
  }
  
@@ -195,9 +196,14 @@ index 4fa1e1e..195499d 100644
 +    /* The chip has left the bus by itself, during a probe for one: it comes back clean, owed no reset or reboot. */
 +    if (usbdev->udev->state == USB_STATE_NOTATTACHED)
 +        return;
-+    /* During a probe the USB core skips a queued reset: the failed probe has unbound the interface by then. */
-+    if (usbdev->intf->condition == USB_INTERFACE_BINDING)
++    /* Not while the interface is being bound or unbound: the USB core skips the reset, or the driver is going. */
++    if (usbdev->intf->condition != USB_INTERFACE_BOUND)
 +        return;
++#ifdef MODULE
++    /* Unloading: the last commands go out with the interface still bound (aicwf_usb_exit). */
++    if (!module_is_live(THIS_MODULE))
++        return;
++#endif
 +    spin_lock_bh(&aicwf_ports_lock);
 +    port = aicwf_port_find(usbdev->udev);
 +    if (port) {
@@ -225,7 +231,7 @@ index 4fa1e1e..195499d 100644
  /**
   *
   */
-@@ -152,11 +302,15 @@ int cmd_mgr_queue_force_defer(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd
+@@ -152,11 +307,15 @@ int cmd_mgr_queue_force_defer(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd
      spin_lock_bh(&cmd_mgr->lock);
  
      if (cmd_mgr->state != RWNX_CMD_MGR_STATE_INITED) {
@@ -242,7 +248,7 @@ index 4fa1e1e..195499d 100644
          return -EPIPE;
      }
  
-@@ -220,11 +374,15 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
+@@ -220,11 +379,15 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
          do {
  			spin_lock_bh(&cmd_mgr->lock);
  			if (cmd_mgr->state != RWNX_CMD_MGR_STATE_INITED) {
@@ -259,7 +265,7 @@ index 4fa1e1e..195499d 100644
  				return -EPIPE;
  			}
              empty = list_empty(&cmd_mgr->cmds);
-@@ -242,11 +400,15 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
+@@ -242,11 +405,15 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
      } else {
  			spin_lock_bh(&cmd_mgr->lock);
  			if (cmd_mgr->state != RWNX_CMD_MGR_STATE_INITED) {
@@ -276,7 +282,7 @@ index 4fa1e1e..195499d 100644
  				return -EPIPE;
  		}
  	}
-@@ -354,6 +516,7 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
+@@ -354,6 +521,7 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
              cmd_timeout(cmd_mgr, cmd, false);
              /* The sender returns this slot on queue errors. */
              ret = -ETIMEDOUT;
@@ -284,7 +290,7 @@ index 4fa1e1e..195499d 100644
          }
  		else{
  			spin_lock_bh(&cmd_mgr->lock);
-@@ -462,6 +625,7 @@ void cmd_mgr_task_process(struct work_struct *work)
+@@ -462,6 +630,7 @@ void cmd_mgr_task_process(struct work_struct *work)
                  printk(KERN_CRIT"%s cmd timed-out cmd_mgr->queue_sz:%d\n", __func__, cmd_mgr->queue_sz);
                  cmd_dump(next);
                  cmd_timeout(cmd_mgr, next, true);
@@ -308,10 +314,10 @@ index bf5528e..da2b4bd 100644
 +
  #endif /* _RWNX_CMDS_H_ */
 diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
-index 12bf85d..e166b5b 100644
+index 041477e..fa76df8 100644
 --- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
 +++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
-@@ -8887,6 +8887,17 @@ static int start_from_bootrom(struct rwnx_hw *rwnx_hw)
+@@ -8889,6 +8889,17 @@ static int start_from_bootrom(struct rwnx_hw *rwnx_hw)
  
  int rwnx_ic_system_init(struct rwnx_hw *rwnx_hw){
  

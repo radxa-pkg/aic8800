@@ -14,14 +14,14 @@ the module unload paths.
  .../drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c    |   1 +
  .../drivers/aic8800/aic8800_fdrv/aicwf_usb.c       |   3 +
  .../drivers/aic8800/aic8800_fdrv/aicwf_usb.h       |   4 +
- .../drivers/aic8800/aic8800_fdrv/rwnx_cmds.c       | 118 ++++++++++++++++++++-
+ .../drivers/aic8800/aic8800_fdrv/rwnx_cmds.c       | 120 ++++++++++++++++++++-
  .../drivers/aic8800/aic8800_fdrv/rwnx_cmds.h       |   6 ++
  .../drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c     |   2 +
  .../drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c     |   8 +-
- 7 files changed, 139 insertions(+), 3 deletions(-)
+ 7 files changed, 140 insertions(+), 4 deletions(-)
 
 diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c
-index e034acf..f764bbc 100644
+index 51de276..64bbb80 100644
 --- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c
 +++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c
 @@ -232,6 +232,7 @@ void aicwf_bus_deinit(struct device *dev)
@@ -69,7 +69,7 @@ index ba626af..d30c2a4 100644
  #ifdef CONFIG_USB_TX_AGGR
      struct aicwf_tx_priv *tx_priv;
 diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
-index e9d77f3..64f381e 100644
+index 79ebbc5..c4f1640 100644
 --- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
 +++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
 @@ -163,7 +163,7 @@ static const struct { u32 addr; const char *name; } fw_state_regs[] = {
@@ -198,7 +198,7 @@ index e9d77f3..64f381e 100644
  /* The firmware stopped answering: reset the USB device, so the driver probes again and loads the firmware afresh.
   * At most once per RESET_INTERVAL on each port, and only with an entry to keep the reboot that must follow; the
   * commands refused meanwhile ask again. */
-@@ -585,7 +695,7 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
+@@ -590,7 +700,7 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
          #else
          bool idle;
          unsigned long tout = msecs_to_jiffies(state_read ? STATE_READ_MS : RWNX_80211_CMD_TIMEOUT_MS/*AIDEN workaround* cmd_mgr->queue_sz*/);
@@ -207,7 +207,16 @@ index e9d77f3..64f381e 100644
              if (state_read) {
                  /* A state read not answered: dropped; the reset after the reads does the rest. */
                  spin_lock_bh(&cmd_mgr->lock);
-@@ -886,6 +996,10 @@ void rwnx_cmd_mgr_quiesce(struct rwnx_cmd_mgr *cmd_mgr)
+@@ -727,7 +837,7 @@ void cmd_mgr_task_process(struct work_struct *work)
+             kfree(next->a2e_msg);
+ 
+             tout = msecs_to_jiffies(RWNX_80211_CMD_TIMEOUT_MS * cmd_mgr->queue_sz);
+-            if (!wait_for_completion_killable_timeout(&next->complete, tout)) {
++            if (!cmd_mgr_wait(usbdev, next, tout)) {
+                 bool idle;
+ 
+                 printk(KERN_CRIT"%s cmd timed-out cmd_mgr->queue_sz:%d\n", __func__, cmd_mgr->queue_sz);
+@@ -891,6 +1001,10 @@ void rwnx_cmd_mgr_quiesce(struct rwnx_cmd_mgr *cmd_mgr)
  {
      if (!cmd_mgr || !cmd_mgr->cmd_wq)
          return;
@@ -236,7 +245,7 @@ index da2b4bd..631ab7b 100644
  void aicwf_set_cmd_tx(void *dev, struct lmac_msg *msg, uint len);
  void cmd_mgr_task_process(struct work_struct *work);
 diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c
-index 6e1e867..dc75d7b 100644
+index ba61393..349d772 100644
 --- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c
 +++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c
 @@ -930,6 +930,8 @@ static inline int rwnx_rx_sm_connect_ind(struct rwnx_hw *rwnx_hw,

@@ -13,7 +13,7 @@ command queued behind it is sent.
  1 file changed, 111 insertions(+), 1 deletion(-)
 
 diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
-index 195499d..e9d77f3 100644
+index 26e3798..79ebbc5 100644
 --- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
 +++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
 @@ -20,6 +20,7 @@
@@ -104,7 +104,7 @@ index 195499d..e9d77f3 100644
  /* The firmware stopped answering: reset the USB device, so the driver probes again and loads the firmware afresh.
   * At most once per RESET_INTERVAL on each port, and only with an entry to keep the reboot that must follow; the
   * commands refused meanwhile ask again. */
-@@ -364,6 +438,7 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
+@@ -369,6 +443,7 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
      struct aic_usb_dev *usbdev = container_of(cmd_mgr, struct aic_usb_dev, cmd_mgr);
  #endif
      bool defer_push = false;
@@ -112,7 +112,7 @@ index 195499d..e9d77f3 100644
      u8_l empty = 0;
  
      //RWNX_DBG(RWNX_FN_ENTRY_STR);
-@@ -386,6 +461,12 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
+@@ -391,6 +466,12 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
  				return -EPIPE;
  			}
              empty = list_empty(&cmd_mgr->cmds);
@@ -125,7 +125,7 @@ index 195499d..e9d77f3 100644
              if(!empty) {
                  spin_unlock_bh(&cmd_mgr->lock);
                  if(in_softirq()) {
-@@ -502,9 +583,29 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
+@@ -507,9 +588,29 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
              /* TODO: kill the cmd at fw level */
          }
          #else
@@ -156,7 +156,7 @@ index 195499d..e9d77f3 100644
          #ifdef AICWF_SDIO_SUPPORT
              ret = aicwf_sdio_writeb(sdiodev, SDIOWIFI_WAKEUP_REG, 2);
              if (ret < 0) {
-@@ -622,8 +723,17 @@ void cmd_mgr_task_process(struct work_struct *work)
+@@ -627,8 +728,17 @@ void cmd_mgr_task_process(struct work_struct *work)
  
              tout = msecs_to_jiffies(RWNX_80211_CMD_TIMEOUT_MS * cmd_mgr->queue_sz);
              if (!wait_for_completion_killable_timeout(&next->complete, tout)) {
