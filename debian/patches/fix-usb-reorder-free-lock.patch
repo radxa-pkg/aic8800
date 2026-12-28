@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NomDeTom <nomdetom@protonmail.com>
+Date: Mon, 28 Dec 2026 11:46:36 +0000
+Subject: [PATCH] usb: do not free reorder state while the unload walks it
+
+Reception now stops before the interfaces go, and ends each station's reorder timers then. A station can still leave at that moment, through cfg80211 or the work for a lost station, and its state was freed under the walk. Looking a station up to free it and walking them all now take a mutex: ending the timers sleeps, so the list's spinlock can't cover it.
+---
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c | 5 +++++
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.h | 2 ++
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c    | 6 ++++--
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c  | 2 ++
+ 4 files changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c
+index 1f3d3a3..7054680 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c
+@@ -1096,6 +1096,7 @@ struct aicwf_rx_priv *aicwf_rx_init(void *arg)
+         return NULL;
+     }
+     spin_lock_init(&rx_priv->stas_reord_lock);
++    mutex_init(&rx_priv->stas_reord_free_lock);
+     INIT_LIST_HEAD(&rx_priv->stas_reord_list);
+ #endif
+ 
+@@ -1162,8 +1163,10 @@ void aicwf_rx_stop(struct aicwf_rx_priv* rx_priv)
+ #endif
+ #ifdef AICWF_RX_REORDER
+     /* Their work delivers to the interfaces, which the platform teardown frees next. */
++    mutex_lock(&rx_priv->stas_reord_free_lock);
+     list_for_each_entry(reord_info, &rx_priv->stas_reord_list, list)
+         reord_stop_sta(reord_info);
++    mutex_unlock(&rx_priv->stas_reord_free_lock);
+ #endif
+ 	AICWFDBG(LOGINFO, "%s Exit\n", __func__);
+ }
+@@ -1177,10 +1180,12 @@ void aicwf_rx_release(struct aicwf_rx_priv* rx_priv)
+ 
+ 	AICWFDBG(LOGINFO, "%s Enter\n", __func__);
+ #ifdef AICWF_RX_REORDER
++    mutex_lock(&rx_priv->stas_reord_free_lock);
+     list_for_each_entry_safe(reord_info, tmp,
+         &rx_priv->stas_reord_list, list) {
+         reord_deinit_sta(rx_priv, reord_info);
+     }
++    mutex_unlock(&rx_priv->stas_reord_free_lock);
+ #endif
+ #ifdef AICWF_USB_SUPPORT
+ #ifdef CONFIG_USB_RX_REASSEMBLE
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.h b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.h
+index 72509e2..69de0c6 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.h
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.h
+@@ -10,6 +10,7 @@
+ #define _AICWF_TXRXIF_H_
+ 
+ #include <linux/skbuff.h>
++#include <linux/mutex.h>
+ #include <linux/sched.h>
+ #include "ipc_shared.h"
+ #include "aicwf_rx_prealloc.h"
+@@ -244,6 +245,7 @@ struct aicwf_rx_priv {
+     struct list_head rxframes_freequeue;
+     struct list_head stas_reord_list;
+     spinlock_t stas_reord_lock;
++    struct mutex stas_reord_free_lock; /* held to look a station up and free it, or to walk them all: those sleep */
+     struct recv_msdu *recv_frames;
+ #endif
+ 
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
+index ca1606d..128c706 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
+@@ -3774,6 +3774,7 @@ static int rwnx_cfg80211_del_station_compat(struct wiphy *wiphy,
+ 				macaddr = cur->mac_addr;
+ 				AICWFDBG(LOGINFO, "deinit:macaddr:%x,%x,%x,%x,%x,%x\r\n", macaddr[0],macaddr[1],macaddr[2], \
+ 									   macaddr[3],macaddr[4],macaddr[5]);
++				mutex_lock(&rx_priv->stas_reord_free_lock);
+ 				list_for_each_entry_safe(reord_info, reord_tmp,
+ 					&rx_priv->stas_reord_list, list) {
+                     			AICWFDBG(LOGINFO, "reord_mac:%x,%x,%x,%x,%x,%x\r\n", reord_info->mac_addr[0],reord_info->mac_addr[1],reord_info->mac_addr[2], \
+@@ -3783,6 +3784,7 @@ static int rwnx_cfg80211_del_station_compat(struct wiphy *wiphy,
+ 						break;
+ 					}
+ 				}
++				mutex_unlock(&rx_priv->stas_reord_free_lock);
+ 			}
+ #endif
+ 
+@@ -3903,7 +3905,7 @@ void apm_staloss_work_process(struct work_struct *work)
+ 			macaddr = cur->mac_addr;
+ 			AICWFDBG(LOGINFO, "deinit:macaddr:%x,%x,%x,%x,%x,%x\r\n", macaddr[0], macaddr[1], macaddr[2], \
+ 								   macaddr[3], macaddr[4], macaddr[5]);
+-			//spin_lock_bh(&rx_priv->stas_reord_lock);
++			mutex_lock(&rx_priv->stas_reord_free_lock);
+ 			list_for_each_entry_safe(reord_info, reord_tmp,
+ 				&rx_priv->stas_reord_list, list) {
+ 				AICWFDBG(LOGINFO, "reord_mac:%x,%x,%x,%x,%x,%x\r\n", reord_info->mac_addr[0], reord_info->mac_addr[1], reord_info->mac_addr[2], \
+@@ -3913,7 +3915,7 @@ void apm_staloss_work_process(struct work_struct *work)
+ 					break;
+ 				}
+ 			}
+-			//spin_unlock_bh(&rx_priv->stas_reord_lock);
++			mutex_unlock(&rx_priv->stas_reord_free_lock);
+ 		}
+ #endif
+ 
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c
+index 6354afd..ba61393 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c
+@@ -1255,6 +1255,7 @@ static inline int rwnx_rx_sm_disconnect_ind(struct rwnx_hw *rwnx_hw,
+         macaddr = (u8*)rwnx_vif->ndev->dev_addr;
+ 		AICWFDBG(LOGINFO, "deinit:macaddr:%x,%x,%x,%x,%x,%x\r\n", macaddr[0],macaddr[1],macaddr[2], \
+                                macaddr[3],macaddr[4],macaddr[5]);
++        mutex_lock(&rx_priv->stas_reord_free_lock);
+         list_for_each_entry_safe(reord_info, tmp, &rx_priv->stas_reord_list, list) {
+             macaddr = (u8*)rwnx_vif->ndev->dev_addr;
+ 			AICWFDBG(LOGINFO, "reord_mac:%x,%x,%x,%x,%x,%x\r\n", reord_info->mac_addr[0],reord_info->mac_addr[1],reord_info->mac_addr[2], \
+@@ -1264,6 +1265,7 @@ static inline int rwnx_rx_sm_disconnect_ind(struct rwnx_hw *rwnx_hw,
+                 break;
+             }
+         }
++        mutex_unlock(&rx_priv->stas_reord_free_lock);
+     }
+     else if((rwnx_vif->wdev.iftype == NL80211_IFTYPE_AP) || (rwnx_vif->wdev.iftype == NL80211_IFTYPE_P2P_GO))
+         BUG();//should be not here: del_sta function

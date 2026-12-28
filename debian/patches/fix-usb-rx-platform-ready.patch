@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NomDeTom <nomdetom@protonmail.com>
+Date: Tue, 1 Dec 2026 22:42:15 +0000
+Subject: [PATCH] usb: drop received frames until the platform is ready
+
+The URB completion only checked rwnx_hw, which rwnx_platform_init assigns before the vifs exist; the receive thread could then walk a NULL vif (NULL 0x403 in rwnx_rxdataind_aicwf on reload). Add a platform_ready flag set after rwnx_platform_init returns and clear it before the platform goes away, and drop and count data and management frames in rwnx_rxdataind_aicwf until it is set. Command responses are not gated, so init still completes.
+---
+ .../driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c    |  4 ++++
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c   |  5 +++++
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.h   | 12 ++++++++++++
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_rx.c     |  9 +++++++++
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/usb_host.c    |  3 +++
+ 5 files changed, 33 insertions(+)
+
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c
+index b848421..8a0d659 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c
+@@ -214,6 +214,10 @@ void aicwf_bus_deinit(struct device *dev)
+ 
+ #ifdef AICWF_USB_SUPPORT
+     usb = bus_if->bus_priv.usb;
++
++    /* Drop receive delivery before the platform goes away. */
++    smp_store_release(&usb->platform_ready, false);
++
+ 	aicwf_usb_cancel_all_urbs(usb);//AIDEN
+ 
+     if(g_rwnx_plat && g_rwnx_plat->enabled){
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
+index 548a6d5..e0fe2cd 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
+@@ -2499,6 +2499,8 @@ static int aicwf_usb_probe(struct usb_interface *intf, const struct usb_device_i
+     spin_lock_init(&tx_priv->txdlock);
+ #endif
+ 
++    smp_store_release(&usb_dev->platform_ready, false);
++    atomic_set(&usb_dev->rx_dropped_notready, 0);
+     ret = aicwf_bus_init(0, dev);
+     if (ret < 0) {
+         AICWFDBG(LOGERROR, "aicwf_bus_init err %d\n", ret);
+@@ -2691,6 +2693,9 @@ void aicwf_usb_exit(void)
+     int retry = 5;
+     AICWFDBG(LOGINFO, "%s Enter\r\n", __func__);
+ 
++    if (g_rwnx_plat && g_rwnx_plat->usbdev)
++        smp_store_release(&g_rwnx_plat->usbdev->platform_ready, false);
++
+     AICWFDBG(LOGDEBUG, "%s in_interrupt:%d in_softirq:%d in_atomic:%d\r\n", __func__, (int)in_interrupt(), (int)in_softirq(), (int)in_atomic());
+ 
+     do{
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.h b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.h
+index d9e4b35..e4041ec 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.h
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.h
+@@ -188,10 +188,22 @@ struct aic_usb_dev {
+ #ifdef CONFIG_TX_TASKLET//AIDEN tasklet
+ 	struct tasklet_struct xmit_tasklet;
+ #endif
++	/* Set only after rwnx_platform_init has created the vifs; the receive paths drop frames until
++	 * then, because rwnx_hw is assigned before the vifs exist. Cleared before the platform goes. */
++	bool platform_ready;
++	atomic_t rx_dropped_notready;
+ 	u16 chipid;
+     bool tbusy;
+ };
+ 
++/* Data and management frames may be delivered only once the platform and its vifs are ready. */
++static inline bool aicwf_usb_platform_ready(struct aic_usb_dev *usb)
++{
++	if (!usb || !smp_load_acquire(&usb->platform_ready))
++		return false;
++	return usb->rwnx_hw != NULL;
++}
++
+ extern void aicwf_usb_exit(void);
+ extern void aicwf_usb_register(void);
+ extern void aicwf_usb_tx_flowctrl(struct rwnx_hw *rwnx_hw, bool state);
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_rx.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_rx.c
+index 6a72cc3..de893b0 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_rx.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_rx.c
+@@ -2259,6 +2259,15 @@ u8 rwnx_rxdataind_aicwf(struct rwnx_hw *rwnx_hw, void *hostid, void *rx_priv)
+ 	int vif_idx;
+ 	struct rwnx_vif *vif_itr = NULL;
+ 	struct rwnx_sta *cur_sta;
++#endif
++#if defined(AICWF_USB_SUPPORT)
++    /* Deliver data and management only once the platform and its vifs exist; command responses
++     * (USB_TYPE_CFG_CMD_RSP -> rwnx_rx_handle_msg) are not gated, so init still completes. */
++    if (rwnx_hw && rwnx_hw->usbdev && !aicwf_usb_platform_ready(rwnx_hw->usbdev)) {
++        atomic_inc(&rwnx_hw->usbdev->rx_dropped_notready);
++        dev_kfree_skb(skb);
++        return 0;
++    }
+ #endif
+     REG_SW_SET_PROFILING(rwnx_hw, SW_PROF_RWNXDATAIND);
+     hw_rxhdr = (struct hw_rxhdr *)skb->data;
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/usb_host.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/usb_host.c
+index fca8dc4..8fa4039 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/usb_host.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/usb_host.c
+@@ -143,6 +143,9 @@ int aicwf_rwnx_usb_platform_init(struct aic_usb_dev *usbdev)
+     rwnx_plat->usbdev = usbdev;
+ 
+     ret = rwnx_platform_init(rwnx_plat, &drvdata);
++    /* rwnx_hw and its vifs exist only once rwnx_platform_init has returned 0. */
++    if (ret == 0)
++        smp_store_release(&usbdev->platform_ready, true);
+ #if 0
+     pci_set_drvdata(pci_dev, drvdata);
+ 
