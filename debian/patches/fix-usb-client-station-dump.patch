@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: robola <pl.liang@163.com>
+Date: Wed, 2 Dec 2026 22:40:49 +0800
+Subject: [PATCH] usb: report the access point in a client's station dump
+
+rwnx_cfg80211_dump_station() previously ignored RWNX_VIF_TYPE() and
+unconditionally walked rwnx_vif->ap.sta_list (which aliases
+rwnx_vif->sta in struct rwnx_vif's union). In STA/P2P_CLIENT mode
+this caused `iw dev <iface> station dump` to return nothing and
+NetworkManager's wifi_nl80211_get_station() (NL80211_CMD_GET_STATION
+with NLM_F_DUMP) to report 0 Bit/s.
+
+Dispatch by interface type consistently with rwnx_cfg80211_get_station():
+return -EINVAL in monitor mode, return rwnx_vif->sta.ap at idx == 0
+when connected in STA/P2P_CLIENT mode, and lock cb_lock while walking
+valid entries of ap.sta_list otherwise.
+
+Tested on CachyOS (Linux 7.3.6-3-cachyos, NetworkManager 1.58):
+`iw dev wlan1 station dump` and KDE/NetworkManager now report the
+negotiated 600.4 MBit/s Wi-Fi 6 link bitrate.
+---
+ .../drivers/aic8800/aic8800_fdrv/rwnx_main.c       | 26 ++++++++++++++++------
+ 1 file changed, 19 insertions(+), 7 deletions(-)
+
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
+index e040622..903a74c 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
+@@ -6154,14 +6154,26 @@ static int rwnx_cfg80211_dump_station(struct wiphy *wiphy,
+     }
+ #endif
+ 
+-    list_for_each_entry(sta_iter, &rwnx_vif->ap.sta_list, list) {
+-        if (i < idx) {
+-            i++;
+-            continue;
+-        }
++    if (RWNX_VIF_TYPE(rwnx_vif) == NL80211_IFTYPE_MONITOR)
++        return -EINVAL;
++    else if ((RWNX_VIF_TYPE(rwnx_vif) == NL80211_IFTYPE_STATION) ||
++             (RWNX_VIF_TYPE(rwnx_vif) == NL80211_IFTYPE_P2P_CLIENT)) {
++        if (idx == 0 && rwnx_vif->up && rwnx_vif->sta.ap)
++            sta = rwnx_vif->sta.ap;
++    } else {
++        spin_lock_bh(&rwnx_vif->rwnx_hw->cb_lock);
++        list_for_each_entry(sta_iter, &rwnx_vif->ap.sta_list, list) {
++            if (!sta_iter->valid)
++                continue;
++            if (i < idx) {
++                i++;
++                continue;
++            }
+ 
+-        sta = sta_iter;
+-        break;
++            sta = sta_iter;
++            break;
++        }
++        spin_unlock_bh(&rwnx_vif->rwnx_hw->cb_lock);
+     }
+ 
+     if (sta == NULL)
