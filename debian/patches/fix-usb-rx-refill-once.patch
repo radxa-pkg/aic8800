@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NomDeTom <nomdetom@protonmail.com>
+Date: Thu, 31 Dec 2026 00:00:00 +0000
+Subject: [PATCH] usb: submit each receive buffer once in a refill
+
+With the device gone, a receive URB can be accepted and fail at once. Its
+buffer goes back to the pool while the refill is still taking buffers from
+it, so the refill never ends. Submit no more than the pool holds in one
+refill.
+
+The endless refill also hid a second fault. A chip that was running before
+the probe can send data before rwnx_hw is set. Those buffers went back to
+the pool, and only a refill still running submitted them again. Once all 20
+were back, no data came in: the station joined, but got no EAPOL frame.
+Submit them again, unless the URB failed.
+
+The same change is merged in shenmintao/aic8800d80 (shenmintao/aic8800d80#215).
+---
+ .../driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c    | 15 ++++++++++++---
+ 1 file changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
+index 0548771..25018b4 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
+@@ -282,6 +282,9 @@ static void aicwf_usb_rx_complete(struct urb *urb)
+         aicwf_prealloc_rxbuff_free(rx_buff, &rx_priv->rxbuff_lock);
+         aicwf_usb_rx_buf_put(usb_dev, usb_buf);
+         AICWFDBG(LOGERROR, "usb_dev->rwnx_hw is not ready \r\n");
++        /* Data left from before the probe: keep receiving. After an error, don't: the device may be gone. */
++        if (!urb->status)
++            aicwf_usb_rx_submit_all_urb_(usb_dev);
+         return;
+     }
+ 
+@@ -357,6 +360,9 @@ static void aicwf_usb_rx_complete(struct urb *urb)
+ 		aicwf_dev_skb_free(skb);
+         aicwf_usb_rx_buf_put(usb_dev, usb_buf);
+ 		AICWFDBG(LOGERROR, "usb_dev->rwnx_hw is not ready \r\n");
++		/* Data left from before the probe: keep receiving. After an error, don't: the device may be gone. */
++		if (!urb->status)
++			aicwf_usb_rx_submit_all_urb_(usb_dev);
+ 		return;
+ 	}
+ 
+@@ -830,14 +836,15 @@ static int aicwf_usb_submit_rx_urb(struct aic_usb_dev *usb_dev,
+ static void aicwf_usb_rx_submit_all_urb(struct aic_usb_dev *usb_dev)
+ {
+     struct aicwf_usb_buf *usb_buf;
+-//	int i = 0;
++    int i;
+ 
+     if (usb_dev->state != USB_UP_ST) {
+         AICWFDBG(LOGERROR, "bus is not up=%d\n", usb_dev->state);
+         return;
+     }
+ 
+-    while((usb_buf = aicwf_usb_rx_buf_get(usb_dev)) != NULL) {
++    /* Each buffer once: with the device gone a URB can fail, and give its buffer back, before the next is submitted. */
++    for (i = 0; i < AICWF_USB_RX_URBS && (usb_buf = aicwf_usb_rx_buf_get(usb_dev)) != NULL; i++) {
+         if (aicwf_usb_submit_rx_urb(usb_dev, usb_buf)) {
+             AICWFDBG(LOGERROR, "sub rx fail\n");
+             return;
+@@ -900,13 +907,15 @@ static int aicwf_usb_submit_msg_rx_urb(struct aic_usb_dev *usb_dev,
+ static void aicwf_usb_msg_rx_submit_all_urb(struct aic_usb_dev *usb_dev)
+ {
+     struct aicwf_usb_buf *usb_buf;
++    int i;
+ 
+     if (usb_dev->state != USB_UP_ST) {
+         AICWFDBG(LOGERROR, "bus is not up=%d\n", usb_dev->state);
+         return;
+     }
+ 
+-    while((usb_buf = aicwf_usb_msg_rx_buf_get(usb_dev)) != NULL) {
++    /* Each buffer once, as for the data URBs. */
++    for (i = 0; i < AICWF_USB_MSG_RX_URBS && (usb_buf = aicwf_usb_msg_rx_buf_get(usb_dev)) != NULL; i++) {
+         if (aicwf_usb_submit_msg_rx_urb(usb_dev, usb_buf)) {
+             AICWFDBG(LOGERROR, "usb msg rx refill fail\n");
+             if (usb_dev->state != USB_UP_ST)
