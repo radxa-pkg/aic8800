@@ -40,3 +40,4 @@ fix-usb-wake-lock-owner.patch
 fix-usb-dropped-scan-start.patch
 fix-usb-cmd-worker-stop.patch
 fix-usb-cmd-worker-stop-failed-probe.patch
+fix-usb-scan-end-once.patch

@@ -5,22 +5,13 @@ Subject: [PATCH] usb: leave the scanning state when a scan can not be started
 
 An error before the scan start was sent left `scanning` set, so every later scan was refused as busy. The error itself was replaced by -ENOMEM.
 ---
- .../driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c    | 13 +++++++++----
- 1 file changed, 9 insertions(+), 4 deletions(-)
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c | 15 +++++++++++----
+ 1 file changed, 11 insertions(+), 4 deletions(-)
 
 diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c
-index 8b931b5..8ac1d2a 100644
+index 8b931b5..71da4bd 100644
 --- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c
 +++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c
-@@ -4093,7 +4093,7 @@ int rwnx_send_scanu_req(struct rwnx_hw *rwnx_hw, struct rwnx_vif *rwnx_vif,
-     struct mm_add_if_cfm add_if_cfm;
-     int i;
-     uint8_t chan_flags = 0;
--    int err;
-+    int err = -ENOMEM;
- 
-     RWNX_DBG(RWNX_FN_ENTRY_STR);
- 
 @@ -4141,7 +4141,8 @@ int rwnx_send_scanu_req(struct rwnx_hw *rwnx_hw, struct rwnx_vif *rwnx_vif,
                     	*/
  
@@ -31,7 +22,19 @@ index 8b931b5..8ac1d2a 100644
                  }
  
                  /* Save the index retrieved from LMAC */
-@@ -4215,11 +4216,15 @@ int rwnx_send_scanu_req(struct rwnx_hw *rwnx_hw, struct rwnx_vif *rwnx_vif,
+@@ -4179,8 +4180,10 @@ int rwnx_send_scanu_req(struct rwnx_hw *rwnx_hw, struct rwnx_vif *rwnx_vif,
+         #else
+         ie_req = rwnx_msg_zalloc(SCANU_VENDOR_IE_REQ, TASK_SCANU, DRV_TASK_ID,
+                               sizeof(struct scanu_vendor_ie_req));
+-        if (!ie_req)
++        if (!ie_req) {
++            err = -ENOMEM;
+             goto error;
++        }
+ 
+         ie_req->add_ie_len = param->ie_len;
+         ie_req->vif_idx = rwnx_vif->vif_index;
+@@ -4215,11 +4218,15 @@ int rwnx_send_scanu_req(struct rwnx_hw *rwnx_hw, struct rwnx_vif *rwnx_vif,
      }
  
      /* Send the SCANU_START_REQ message to LMAC FW */
