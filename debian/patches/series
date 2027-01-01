@@ -41,3 +41,4 @@ fix-usb-reorder-timers-stop.patch
 fix-usb-message-without-vif.patch
 fix-usb-reorder-free-lock.patch
 fix-usb-connect-refused.patch
+fix-usb-disconnect-without-connect.patch
