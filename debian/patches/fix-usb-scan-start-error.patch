@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NomDeTom <nomdetom@protonmail.com>
+Date: Fri, 25 Dec 2026 10:19:44 +0000
+Subject: [PATCH] usb: leave the scanning state when a scan can not be started
+
+An error before the scan start was sent left `scanning` set, so every later scan was refused as busy. The error itself was replaced by -ENOMEM.
+---
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c | 15 +++++++++++----
+ 1 file changed, 11 insertions(+), 4 deletions(-)
+
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c
+index 8b931b5..71da4bd 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_tx.c
+@@ -4141,7 +4141,8 @@ int rwnx_send_scanu_req(struct rwnx_hw *rwnx_hw, struct rwnx_vif *rwnx_vif,
+                    	*/
+ 
+                 if (add_if_cfm.status != 0) {
+-                    return -EIO;
++                    err = -EIO;
++					goto error;
+                 }
+ 
+                 /* Save the index retrieved from LMAC */
+@@ -4179,8 +4180,10 @@ int rwnx_send_scanu_req(struct rwnx_hw *rwnx_hw, struct rwnx_vif *rwnx_vif,
+         #else
+         ie_req = rwnx_msg_zalloc(SCANU_VENDOR_IE_REQ, TASK_SCANU, DRV_TASK_ID,
+                               sizeof(struct scanu_vendor_ie_req));
+-        if (!ie_req)
++        if (!ie_req) {
++            err = -ENOMEM;
+             goto error;
++        }
+ 
+         ie_req->add_ie_len = param->ie_len;
+         ie_req->vif_idx = rwnx_vif->vif_index;
+@@ -4215,11 +4218,15 @@ int rwnx_send_scanu_req(struct rwnx_hw *rwnx_hw, struct rwnx_vif *rwnx_vif,
+     }
+ 
+     /* Send the SCANU_START_REQ message to LMAC FW */
+-    return rwnx_send_msg(rwnx_hw, req, 1,  SCANU_START_CFM_ADDTIONAL, NULL);
++    /* rwnx_send_msg consumes req even on rejection or timeout. */
++    if ((err = rwnx_send_msg(rwnx_hw, req, 1,  SCANU_START_CFM_ADDTIONAL, NULL)))
++        rwnx_hw->scanning = 0;
++    return err;
+ error:
+     if (req != NULL)
+         rwnx_msg_free(rwnx_hw, req);
+-    return -ENOMEM;
++    rwnx_hw->scanning = 0;
++    return err;
+ }
+ 
+ int rwnx_send_scanu_cancel_req(struct rwnx_hw *rwnx_hw, struct scan_cancel_cfm *cfm)

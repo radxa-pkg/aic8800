@@ -1,0 +1,296 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NomDeTom <nomdetom@protonmail.com>
+Date: Thu, 31 Dec 2026 00:00:00 +0000
+Subject: [PATCH] usb: end a scan from one place, once
+
+cfg80211's scan request was ended from the receive path, an interface going
+down, the P2P device stopping and a dropped scan start, with nothing between
+them. Two at once could both call cfg80211_scan_done(), the second on a request
+already freed. Whoever finds the request under cb_lock now ends it.
+
+A WEXT or scheduled scan uses a request the driver makes itself, in the same
+field. After a WEXT scan that timed out, the next cfg80211 request could be
+freed as if it were the driver's. Keep cfg80211's in a field of its own.
+
+The same change is merged in shenmintao/aic8800d80 (shenmintao/aic8800d80#216).
+---
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c   |  25 +-------
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_defs.h   |   3 +-
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c   | 100 ++++++++++++++++++++++---------
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.h   |   1 +
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c |  32 ++--------
+ 5 files changed, 83 insertions(+), 78 deletions(-)
+
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
+index 4fa1e1e..bdf1520 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_cmds.c
+@@ -15,6 +15,7 @@
+ #include <linux/list.h>
+ 
+ #include "rwnx_cmds.h"
++#include "rwnx_main.h"
+ #include "rwnx_defs.h"
+ #include "rwnx_strs.h"
+ #include "rwnx_events.h"
+@@ -97,31 +98,9 @@ static bool cmd_drop_pending(struct rwnx_cmd_mgr *cmd_mgr)
+ static void cmd_scan_lost(struct rwnx_cmd_mgr *cmd_mgr)
+ {
+     struct rwnx_hw *rwnx_hw = container_of(cmd_mgr, struct aic_usb_dev, cmd_mgr)->rwnx_hw;
+-    struct cfg80211_scan_request *request;
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
+-    struct cfg80211_scan_info info = {
+-        .aborted = true,
+-    };
+-#endif
+ 
+-#ifdef CONFIG_USE_WIRELESS_EXT
+-    /* An old-style scan waits with a timeout of its own. */
+-    if (rwnx_hw->wext_scan)
+-        return;
+-#endif
+-#ifdef CONFIG_SCHED_SCAN
+-    if (rwnx_hw->is_sched_scan)
+-        return;
+-#endif
+-    request = xchg(&rwnx_hw->scan_request, NULL);
+     rwnx_hw->scanning = 0;
+-    if (!request)
+-        return;
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
+-    cfg80211_scan_done(request, &info);
+-#else
+-    cfg80211_scan_done(request, true);
+-#endif
++    rwnx_scan_end(rwnx_hw, NULL, true);
+ }
+ 
+ /* @deferred: the command was sent by the worker, so its sender has already been told that it was accepted. */
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_defs.h b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_defs.h
+index bab1e83..1d67234 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_defs.h
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_defs.h
+@@ -793,7 +793,8 @@ struct rwnx_hw {
+ 	struct aic_sta aic_table[NX_REMOTE_STA_MAX + NX_VIRT_DEV_MAX];
+     #endif
+     struct rwnx_survey_info survey[SCAN_CHANNEL_MAX];
+-    struct cfg80211_scan_request *scan_request;
++    struct cfg80211_scan_request *scan_request;      /* the driver's own, for a WEXT or scheduled scan */
++    struct cfg80211_scan_request *cfg_scan_request;  /* cfg80211's: under cb_lock, ended by rwnx_scan_end() alone */
+ #ifdef CONFIG_SCHED_SCAN
+     struct cfg80211_sched_scan_request *sched_scan_req;
+ #endif
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
+index 563773a..cc0dc36 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
+@@ -1487,6 +1487,56 @@ static int rwnx_open(struct net_device *dev)
+     return error;
+ }
+ 
++/* cfg80211's scan can end from the receive path, an interface going down or the P2P device stopping. Whoever finds
++ * cfg_scan_request under cb_lock ends it, still under the lock: once it is NULL, cfg80211 has been told and may free
++ * it. */
++static bool rwnx_scan_end_locked(struct rwnx_hw *rwnx_hw, bool aborted)
++{
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
++    struct cfg80211_scan_info info = {
++        .aborted = aborted,
++    };
++#endif
++
++    lockdep_assert_held(&rwnx_hw->cb_lock);
++    if (!rwnx_hw->cfg_scan_request)
++        return false;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
++    cfg80211_scan_done(rwnx_hw->cfg_scan_request, &info);
++#else
++    cfg80211_scan_done(rwnx_hw->cfg_scan_request, aborted);
++#endif
++    rwnx_hw->cfg_scan_request = NULL;
++    return true;
++}
++
++static bool rwnx_scan_pending_locked(struct rwnx_hw *rwnx_hw, struct wireless_dev *wdev)
++{
++    return rwnx_hw->cfg_scan_request && (!wdev || rwnx_hw->cfg_scan_request->wdev == wdev);
++}
++
++static bool rwnx_scan_pending(struct rwnx_hw *rwnx_hw, struct wireless_dev *wdev)
++{
++    bool pending;
++
++    spin_lock_bh(&rwnx_hw->cb_lock);
++    pending = rwnx_scan_pending_locked(rwnx_hw, wdev);
++    spin_unlock_bh(&rwnx_hw->cb_lock);
++    return pending;
++}
++
++/* End cfg80211's scan, if there is one (on wdev, unless NULL). True if this call ended it. */
++bool rwnx_scan_end(struct rwnx_hw *rwnx_hw, struct wireless_dev *wdev, bool aborted)
++{
++    bool ended = false;
++
++    spin_lock_bh(&rwnx_hw->cb_lock);
++    if (rwnx_scan_pending_locked(rwnx_hw, wdev))
++        ended = rwnx_scan_end_locked(rwnx_hw, aborted);
++    spin_unlock_bh(&rwnx_hw->cb_lock);
++    return ended;
++}
++
+ /**
+  * int (*ndo_stop)(struct net_device *dev);
+  *     This function is called when network device transistions to the down
+@@ -1557,18 +1607,7 @@ static int rwnx_close(struct net_device *dev)
+     rwnx_radar_cancel_cac(&rwnx_hw->radar);
+ 
+     /* Abort scan request on the vif */
+-    if (rwnx_hw->scan_request &&
+-        rwnx_hw->scan_request->wdev == &rwnx_vif->wdev) {
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
+-        struct cfg80211_scan_info info = {
+-            .aborted = true,
+-        };
+-
+-        cfg80211_scan_done(rwnx_hw->scan_request, &info);
+-#else
+-        cfg80211_scan_done(rwnx_hw->scan_request, true);
+-#endif
+-        rwnx_hw->scan_request = NULL;
++    if (rwnx_scan_end(rwnx_hw, &rwnx_vif->wdev, true)) {
+ 		ret = rwnx_send_scanu_cancel_req(rwnx_hw, NULL);
+ 		mdelay(35);//make sure firmware take affect
+ 		if (ret) {
+@@ -2703,8 +2742,7 @@ static int rwnx_cfg80211_change_iface(struct wiphy *wiphy,
+     }
+ 	if (vif->up) {
+ 	    /* Abort scan request on the vif */
+-	    if (vif->rwnx_hw->scan_request &&
+-	        vif->rwnx_hw->scan_request->wdev == &vif->wdev) {
++	    if (rwnx_scan_pending(vif->rwnx_hw, &vif->wdev)) {
+ #if 0
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
+ 	        struct cfg80211_scan_info info = {
+@@ -2809,18 +2847,7 @@ static void rwnx_cfgp2p_stop_p2p_device(struct wiphy *wiphy, struct wireless_dev
+ 	struct rwnx_hw *rwnx_hw = wiphy_priv(wiphy);
+ 	struct rwnx_vif *rwnx_vif = container_of(wdev, struct rwnx_vif, wdev);
+ 	/* Abort scan request on the vif */
+-	if (rwnx_hw->scan_request &&
+-		rwnx_hw->scan_request->wdev == &rwnx_vif->wdev) {
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
+-		struct cfg80211_scan_info info = {
+-			.aborted = true,
+-		};
+-
+-		cfg80211_scan_done(rwnx_hw->scan_request, &info);
+-#else
+-		cfg80211_scan_done(rwnx_hw->scan_request, true);
+-#endif
+-		rwnx_hw->scan_request = NULL;
++	if (rwnx_scan_end(rwnx_hw, &rwnx_vif->wdev, true)) {
+ 		ret = rwnx_send_scanu_cancel_req(rwnx_hw, NULL);
+ 		if (ret){
+ 			AICWFDBG(LOGERROR, "scanu_cancel fail\n");
+@@ -2929,9 +2956,26 @@ static int rwnx_cfg80211_scan(struct wiphy *wiphy,
+ 		return -EBUSY;
+ 	}
+ 
+-    rwnx_hw->scan_request = request;
+-    if ((error = rwnx_send_scanu_req(rwnx_hw, rwnx_vif, request)))
++#ifdef CONFIG_SCHED_SCAN
++    if (rwnx_hw->is_sched_scan) {
++        rwnx_hw->scan_request = request;
++        if ((error = rwnx_send_scanu_req(rwnx_hw, rwnx_vif, request)))
++            rwnx_hw->scan_request = NULL;
++        return error;
++    }
++#endif
++    spin_lock_bh(&rwnx_hw->cb_lock);
++    rwnx_hw->cfg_scan_request = request;
++    spin_unlock_bh(&rwnx_hw->cb_lock);
++    if ((error = rwnx_send_scanu_req(rwnx_hw, rwnx_vif, request))) {
++        spin_lock_bh(&rwnx_hw->cb_lock);
++        if (rwnx_hw->cfg_scan_request == request)
++            rwnx_hw->cfg_scan_request = NULL;
++        else
++            error = 0;  /* its end came all the same, and cfg80211 has it */
++        spin_unlock_bh(&rwnx_hw->cb_lock);
+         return error;
++    }
+ 
+     return 0;
+ }
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.h b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.h
+index 1250a9c..3c6c3d5 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.h
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.h
+@@ -88,6 +88,7 @@ void aicwf_p2p_alive_timeout(ulong data);
+ #else
+ void aicwf_p2p_alive_timeout(struct timer_list *t);
+ #endif
++bool rwnx_scan_end(struct rwnx_hw *rwnx_hw, struct wireless_dev *wdev, bool aborted);
+ int rwnx_send_check_p2p(struct cfg80211_scan_request *param);
+ void apm_staloss_work_process(struct work_struct *work);
+ void apm_probe_sta_work_process(struct work_struct *work);
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c
+index b437770..79a675a 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c
+@@ -29,6 +29,7 @@
+ #include "aicwf_wext_linux.h"
+ #endif
+ #include "rwnx_msg_rx.h"
++#include "rwnx_main.h"
+ 
+ void rwnx_cfg80211_unlink_bss(struct rwnx_hw *rwnx_hw, struct rwnx_vif *rwnx_vif);
+ 
+@@ -647,44 +648,23 @@ static inline int rwnx_rx_scanu_start_cfm(struct rwnx_hw *rwnx_hw,
+                                           struct ipc_e2a_msg *msg)
+ {
+ 
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
+-			struct cfg80211_scan_info info = {
+-				.aborted = false,
+-			};
+-#endif
++    bool ended;
+ 
+     RWNX_DBG(RWNX_FN_ENTRY_STR);
+ 
+-    if (rwnx_hw->scan_request 
+-#ifdef CONFIG_SCHED_SCAN
+-        && !rwnx_hw->is_sched_scan
+-#endif//CONFIG_SCHED_SCAN
+-#ifdef CONFIG_USE_WIRELESS_EXT
+-		&& !rwnx_hw->wext_scan) {
+-#else
+-		){
+-#endif
+-
+-
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 8, 0)
+-        cfg80211_scan_done(rwnx_hw->scan_request, &info);
+-#else
+-        cfg80211_scan_done(rwnx_hw->scan_request, false);
+-#endif
+-    } 
+-
++    ended = rwnx_scan_end(rwnx_hw, NULL, false);
+ 
+ #ifdef CONFIG_USE_WIRELESS_EXT
+-	else if(rwnx_hw->wext_scan){
++	if(rwnx_hw->wext_scan){
+     	rwnx_hw->wext_scan = 0;
+ 		AICWFDBG(LOGDEBUG, "%s rwnx_hw->wext_scan done!!\r\n", __func__);
+ 		if(rwnx_hw->scan_request){
+ 			vfree(rwnx_hw->scan_request);
+ 		}
+ 		complete(&rwnx_hw->wext_scan_com);
+-	}
++	} else
+ #endif
+-	else {
++	if (!ended && !rwnx_hw->scan_request) {
+         AICWFDBG(LOGERROR, "%s rwnx_hw->scan_request is NULL!!\r\n", __func__);
+     }
+     

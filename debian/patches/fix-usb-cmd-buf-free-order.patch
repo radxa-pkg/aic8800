@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NomDeTom <nomdetom@protonmail.com>
+Date: Fri, 25 Dec 2026 10:19:44 +0000
+Subject: [PATCH] usb: wait for the command worker before freeing its buffer
+
+aicwf_bus_deinit() freed cmd_buf before rwnx_cmd_mgr_deinit() waited for the worker, which could still be sending from it.
+---
+ .../drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c    | 27 +++++++++++-----------
+ 1 file changed, 14 insertions(+), 13 deletions(-)
+
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c
+index b848421..650b39a 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c
+@@ -229,19 +229,6 @@ void aicwf_bus_deinit(struct device *dev)
+         rwnx_platform_deinit(sdiodev->rwnx_hw);
+ #endif
+ 
+-    if (bus_if->cmd_buf) {
+-        #if defined CONFIG_USB_SUPPORT && defined CONFIG_USB_NO_TRANS_DMA_MAP
+-        #if (LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 35))
+-        usb_free_coherent(bus_if->bus_priv.usb->udev, CMD_BUF_MAX, bus_if->cmd_buf, bus_if->bus_priv.usb->cmd_dma_trans_addr);
+-        #else
+-        usb_buffer_free(bus_if->bus_priv.usb->udev, CMD_BUF_MAX, bus_if->cmd_buf, bus_if->bus_priv.usb->cmd_dma_trans_addr);
+-        #endif
+-        #else
+-        kfree(bus_if->cmd_buf);
+-        #endif
+-        bus_if->cmd_buf = NULL;
+-    }
+-
+     if (bus_if->bustx_thread) {
+ 		AICWFDBG(LOGINFO, "%s stop to bustx_thread!! \r\n", __func__);
+ 
+@@ -256,6 +243,20 @@ void aicwf_bus_deinit(struct device *dev)
+ 
+     rwnx_cmd_mgr_deinit(&usb->cmd_mgr);
+ 
++    /* Only now: the command worker, which the line above waits for, sends from this buffer. */
++    if (bus_if->cmd_buf) {
++        #if defined CONFIG_USB_SUPPORT && defined CONFIG_USB_NO_TRANS_DMA_MAP
++        #if (LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 35))
++        usb_free_coherent(bus_if->bus_priv.usb->udev, CMD_BUF_MAX, bus_if->cmd_buf, bus_if->bus_priv.usb->cmd_dma_trans_addr);
++        #else
++        usb_buffer_free(bus_if->bus_priv.usb->udev, CMD_BUF_MAX, bus_if->cmd_buf, bus_if->bus_priv.usb->cmd_dma_trans_addr);
++        #endif
++        #else
++        kfree(bus_if->cmd_buf);
++        #endif
++        bus_if->cmd_buf = NULL;
++    }
++
+ #ifdef CONFIG_TX_TASKLET//AIDEN tasklet
+ 	tasklet_kill(&usb->xmit_tasklet);
+ #endif
