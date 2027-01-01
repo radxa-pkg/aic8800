@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NomDeTom <nomdetom@protonmail.com>
+Date: Thu, 24 Dec 2026 17:24:13 +0000
+Subject: [PATCH] usb: let a station join finish before starting an AP
+
+An AP started while a station on the same chip joins can stop the DC's
+firmware. On the DC, wait while a station or a P2P client is connecting or
+roaming and for 3 s after, at most 8 s.
+
+The wait holds the wiphy lock. A station whose authentication user space does
+(WPA3) needs that lock at each step, so the AP start does not wait at all while
+one is under way, not even for an earlier join.
+---
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_defs.h   |  1 +
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c   | 40 ++++++++++++++++++++++++++++++++
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c |  3 +++
+ 3 files changed, 44 insertions(+)
+
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_defs.h b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_defs.h
+index c7e0ce0..01bc961 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_defs.h
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_defs.h
+@@ -795,6 +795,7 @@ struct rwnx_hw {
+     struct rwnx_survey_info survey[SCAN_CHANNEL_MAX];
+     struct cfg80211_scan_request *scan_request;      /* the driver's own, for a WEXT or scheduled scan */
+     struct cfg80211_scan_request *cfg_scan_request;  /* cfg80211's: under cb_lock, ended by rwnx_scan_end() alone */
++    u64 last_connect_ind;                       /* 64-bit jiffies of the last successful SM_CONNECT_IND; 0: none */
+ #ifdef CONFIG_SCHED_SCAN
+     struct cfg80211_sched_scan_request *sched_scan_req;
+ #endif
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
+index 728c9f4..5e8bfa6 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
+@@ -4222,6 +4222,38 @@ static int rwnx_cfg80211_change_station(struct wiphy *wiphy,
+     return 0;
+ }
+ 
++/* An AP started while a STA on the same chip joins can stop the firmware (the DC: the join's scan, or the next
++ * SM_DISCONNECT_REQ, never answered). So, on the DC, an AP start waits, at most AP_START_WAIT_MAX_MS, while a STA is
++ * connecting or roaming, and for AP_START_JOIN_SETTLE_MS after its connect indication. Only the STA's key installation,
++ * which needs the wiphy lock held here, waits with it: its EAPOL frames go through the data path. While user space
++ * authenticates a STA (WPA3), which needs that lock at every step, the AP start doesn't wait at all. */
++#define AP_START_JOIN_SETTLE_MS	3000
++#define AP_START_WAIT_MAX_MS	8000
++
++static bool rwnx_sta_joining(struct rwnx_hw *rwnx_hw)
++{
++    struct rwnx_vif *vif;
++    bool joining;
++
++#ifdef AICWF_USB_SUPPORT
++    if (rwnx_hw->usbdev->chipid != PRODUCT_ID_AIC8800DC)
++        return false;
++#endif
++    joining = rwnx_hw->last_connect_ind &&
++              time_before64(get_jiffies_64(), rwnx_hw->last_connect_ind + msecs_to_jiffies(AP_START_JOIN_SETTLE_MS));
++    list_for_each_entry(vif, &rwnx_hw->vifs, list) {
++        int state = atomic_read(&vif->drv_conn_state);
++
++        if ((RWNX_VIF_TYPE(vif) != NL80211_IFTYPE_STATION && RWNX_VIF_TYPE(vif) != NL80211_IFTYPE_P2P_CLIENT) ||
++            (state != (int)RWNX_DRV_STATUS_CONNECTING && state != (int)RWNX_DRV_STATUS_ROAMING))
++            continue;
++        if (vif->sta.external_auth)
++            return false;
++        joining = true;
++    }
++    return joining;
++}
++
+ /**
+  * @start_ap: Start acting in AP mode defined by the parameters.
+  */
+@@ -4234,9 +4266,17 @@ static int rwnx_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *dev,
+     struct rwnx_ipc_elem_var elem;
+     struct rwnx_sta *sta;
+     int error = 0;
++    unsigned int waited = 0;
+ 
+     RWNX_DBG(RWNX_FN_ENTRY_STR);
+ 
++    while (waited < AP_START_WAIT_MAX_MS && rwnx_sta_joining(rwnx_hw)) {
++        msleep(100);
++        waited += 100;
++    }
++    if (waited)
++        printk(KERN_INFO "aic8800: the AP start waited %u ms for a STA's join\n", waited);
++
+     INIT_WORK(&rwnx_vif->sta_probe.apmprobestaWork, apm_probe_sta_work_process);
+     rwnx_vif->sta_probe.apmprobesta_wq = create_singlethread_workqueue("apmprobe_wq");
+     if (!rwnx_vif->sta_probe.apmprobesta_wq) {
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c
+index 7ca2d79..a2262ee 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c
+@@ -912,6 +912,9 @@ static inline int rwnx_rx_sm_connect_ind(struct rwnx_hw *rwnx_hw,
+     RWNX_DBG(RWNX_FN_ENTRY_STR);
+ 
+     aicwf_join_watch_stop(rwnx_hw);
++    if (!ind->status_code) {
++        rwnx_hw->last_connect_ind = get_jiffies_64();
++    }
+ 	
+ 	if(!rwnx_vif){
+ 		AICWFDBG(LOGERROR, "%s rwnx_vif is null \r\n", __func__);

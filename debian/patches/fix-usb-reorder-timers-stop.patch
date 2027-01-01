@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NomDeTom <nomdetom@protonmail.com>
+Date: Fri, 25 Dec 2026 10:19:43 +0000
+Subject: [PATCH] usb: end the reorder timers with the receive threads
+
+Stopping the receive threads left the reorder timers and their work running. The work delivers held frames to an interface, which the platform teardown frees before the reorder state is released. They are now ended when reception stops, and the state is kept for the teardown that walks it.
+---
+ .../drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c    |  9 ++++++++
+ .../drivers/aic8800/aic8800_fdrv/rwnx_rx.c         | 25 +++++++++++++++++++++-
+ .../drivers/aic8800/aic8800_fdrv/rwnx_rx.h         |  1 +
+ 3 files changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c
+index 09c7501..1f3d3a3 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_txrxif.c
+@@ -1115,6 +1115,10 @@ static void aicwf_recvframe_queue_deinit(struct list_head *q)
+ /* Stop receive delivery but keep rx_priv and the station reorder state for the platform teardown. */
+ void aicwf_rx_stop(struct aicwf_rx_priv* rx_priv)
+ {
++#ifdef AICWF_RX_REORDER
++    struct reord_ctrl_info *reord_info;
++#endif
++
+ 	AICWFDBG(LOGINFO, "%s Enter\n", __func__);
+ 	AICWFDBG(LOGINFO, "stio rx thread\n");
+ #ifdef AICWF_SDIO_SUPPORT
+@@ -1155,6 +1159,11 @@ void aicwf_rx_stop(struct aicwf_rx_priv* rx_priv)
+ 	rxbuff_queue_flush(rx_priv);
+ #else
+ 	aicwf_frame_queue_flush(&rx_priv->rxq);
++#endif
++#ifdef AICWF_RX_REORDER
++    /* Their work delivers to the interfaces, which the platform teardown frees next. */
++    list_for_each_entry(reord_info, &rx_priv->stas_reord_list, list)
++        reord_stop_sta(reord_info);
+ #endif
+ 	AICWFDBG(LOGINFO, "%s Exit\n", __func__);
+ }
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_rx.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_rx.c
+index a99a809..698a0c7 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_rx.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_rx.c
+@@ -1600,6 +1600,29 @@ int reord_flush_tid(struct aicwf_rx_priv *rx_priv, struct sk_buff *skb, u8 tid)
+     return 0;
+ }
+ 
++/*
++ * End a station's reorder timers and their work, and keep its state: the platform teardown still walks it.
++ * Call with reception stopped. With enable off the worker does not start the timer again.
++ */
++void reord_stop_sta(struct reord_ctrl_info *reord_info)
++{
++    struct reord_ctrl *preorder_ctrl;
++    u8 i;
++
++    for (i = 0; i < ARRAY_SIZE(reord_info->preorder_ctrl); i++) {
++        preorder_ctrl = &reord_info->preorder_ctrl[i];
++        spin_lock_bh(&preorder_ctrl->reord_list_lock);
++        preorder_ctrl->enable = false;
++        spin_unlock_bh(&preorder_ctrl->reord_list_lock);
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0))
++        timer_delete_sync(&preorder_ctrl->reord_timer);
++#else
++        del_timer_sync(&preorder_ctrl->reord_timer);
++#endif
++        cancel_work_sync(&preorder_ctrl->reord_timer_work);
++    }
++}
++
+ void reord_deinit_sta(struct aicwf_rx_priv* rx_priv, struct reord_ctrl_info *reord_info)
+ {
+     u8 i = 0;
+@@ -1909,7 +1932,7 @@ void reord_timeout_worker(struct work_struct *work)
+ 
+ 	spin_lock_bh(&preorder_ctrl->reord_list_lock);
+ #if 1//AIDEN
+-	if (reord_rxframes_process(rx_priv, preorder_ctrl, true)==true) {
++	if (reord_rxframes_process(rx_priv, preorder_ctrl, true)==true && preorder_ctrl->enable) {
+ 		mod_timer(&preorder_ctrl->reord_timer, jiffies + msecs_to_jiffies(reorder_timeout/*REORDER_UPDATE_TIME*/));
+ 	}
+ #endif
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_rx.h b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_rx.h
+index e8595a1..d854a97 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_rx.h
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_rx.h
+@@ -374,6 +374,7 @@ struct recv_msdu *reord_rxframe_alloc(spinlock_t *lock, struct list_head *q);
+ void reord_rxframe_free(spinlock_t *lock, struct list_head *q, struct list_head *list);
+ struct reord_ctrl_info *reord_init_sta( struct aicwf_rx_priv *rx_priv, const u8 *mac_addr);
+ void reord_deinit_sta(struct aicwf_rx_priv *rx_priv, struct reord_ctrl_info *reord_info);
++void reord_stop_sta(struct reord_ctrl_info *reord_info);
+ int reord_need_check(struct reord_ctrl *preorder_ctrl, u16 seq_num);
+ int reord_rxframe_enqueue(struct reord_ctrl *preorder_ctrl, struct recv_msdu *prframe);
+ void reord_timeout_worker(struct work_struct *work);
