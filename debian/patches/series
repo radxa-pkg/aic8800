@@ -42,3 +42,4 @@ fix-usb-message-without-vif.patch
 fix-usb-reorder-free-lock.patch
 fix-usb-connect-refused.patch
 fix-usb-disconnect-without-connect.patch
+fix-usb-disconnect-unconfirmed.patch

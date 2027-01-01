@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NomDeTom <nomdetom@protonmail.com>
+Date: Fri, 1 Jan 2027 02:37:38 +0000
+Subject: [PATCH] usb: end a disconnect the firmware never confirms
+
+The firmware can leave out SM_DISCONNECT_IND, for one after a connect whose
+result it never sent. The vif then stayed disconnecting: it ignored every
+connect and refused every disconnect until the interface was taken down.
+
+End such a disconnect after 5 s, longer than the request itself may take, in
+the thread that handles the firmware's messages.
+---
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_sdio.c  |  3 +++
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c   |  9 ++++++++
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_defs.h   |  2 ++
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c   | 34 +++++++++++++++++++++++++++++++
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c | 35 ++++++++++++++++++++++++++++----
+ src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.h |  1 +
+ 6 files changed, 80 insertions(+), 4 deletions(-)
+
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_sdio.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_sdio.c
+index f8e79cc..9a7a895 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_sdio.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_sdio.c
+@@ -19,6 +19,7 @@
+ #include "aicwf_sdio.h"
+ #include "sdio_host.h"
+ #include "rwnx_defs.h"
++#include "rwnx_msg_rx.h"
+ #include "rwnx_platform.h"
+ #ifdef CONFIG_INGENIC_T20
+ #include "mach/jzmmc.h"
+@@ -955,6 +956,8 @@ int sdio_busrx_thread(void *data)
+             if(bus_if->state == BUS_DOWN_ST)
+                 break;
+             aicwf_process_rxframes(rx_priv);
++            if (rx_priv->sdiodev->rwnx_hw)
++                rwnx_rx_end_overdue_disconnects(rx_priv->sdiodev->rwnx_hw);
+         }
+     }
+ 
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
+index 4343d2c..a7c6f2c 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/aicwf_usb.c
+@@ -13,6 +13,7 @@
+ #include "aicwf_usb.h"
+ #include "rwnx_tx.h"
+ #include "rwnx_defs.h"
++#include "rwnx_msg_rx.h"
+ #include "usb_host.h"
+ #include "rwnx_platform.h"
+ #include "rwnx_msg_tx.h"
+@@ -1349,6 +1350,12 @@ int usb_busrx_thread(void *data)
+             }
+ 			//rx_priv->rx_thread_working = 1;//AIDEN
+             aicwf_process_rxframes(rx_priv);
++#ifdef CONFIG_USB_MSG_IN_EP
++            if (rx_priv->usbdev->msg_in_pipe) /* then the messages have their own thread */
++                continue;
++#endif
++            if (aicwf_usb_msg_ready(rx_priv->usbdev))
++                rwnx_rx_end_overdue_disconnects(rx_priv->usbdev->rwnx_hw);
+         }
+     }
+ 
+@@ -1394,6 +1401,8 @@ int usb_msg_busrx_thread(void *data)
+                 break;
+ 	    }
+             aicwf_process_msg_rxframes(rx_priv);
++            if (aicwf_usb_msg_ready(rx_priv->usbdev))
++                rwnx_rx_end_overdue_disconnects(rx_priv->usbdev->rwnx_hw);
+         }
+     }
+ 
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_defs.h b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_defs.h
+index 9785ae1..9fa03ef 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_defs.h
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_defs.h
+@@ -409,6 +409,8 @@ struct rwnx_vif {
+     unsigned long drv_flags;
+     atomic_t drv_conn_state;
+ 	spinlock_t conn_state_lock;
++    unsigned long disconnect_due;           /* jiffies: SM_DISCONNECT_IND overdue from here */
++    struct delayed_work disconnect_work;
+     u8 drv_vif_index;           /* Identifier of the VIF in driver */
+     u8 vif_index;               /* Identifier of the station in FW */
+     u8 ch_index;                /* Channel context identifier */
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
+index f410a9d..8a7fd40 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_main.c
+@@ -1306,6 +1306,9 @@ void netdev_br_init(struct net_device *netdev)
+ }
+ #endif /* CONFIG_BR_SUPPORT */
+ 
++/* Longer than the disconnect request itself may take (RWNX_80211_CMD_TIMEOUT_MS). */
++#define DISCONNECT_IND_MS   5000
++
+ void rwnx_set_conn_state(struct rwnx_vif *vif, atomic_t *drv_conn_state, int state){
+ 	spin_lock_bh(&vif->conn_state_lock);
+     if((int)atomic_read(drv_conn_state) != state){
+@@ -1315,10 +1318,37 @@ void rwnx_set_conn_state(struct rwnx_vif *vif, atomic_t *drv_conn_state, int sta
+             s_conn_state[state]);
+         
+         atomic_set(drv_conn_state, state);
++        if (state == (int)RWNX_DRV_STATUS_DISCONNECTING) {
++            vif->disconnect_due = jiffies + msecs_to_jiffies(DISCONNECT_IND_MS);
++            cancel_delayed_work(&vif->disconnect_work);
++            schedule_delayed_work(&vif->disconnect_work, msecs_to_jiffies(DISCONNECT_IND_MS));
++        }
+     }
+ 	spin_unlock_bh(&vif->conn_state_lock);
+ }
+ 
++/* Only wakes the thread that handles the firmware's messages: ending the disconnect there keeps it in turn with them. */
++static void rwnx_disconnect_overdue_work(struct work_struct *work)
++{
++    struct rwnx_vif *vif = container_of(to_delayed_work(work), struct rwnx_vif, disconnect_work);
++    struct aicwf_bus *bus_if;
++
++    if (atomic_read(&vif->drv_conn_state) != (int)RWNX_DRV_STATUS_DISCONNECTING)
++        return;
++#ifdef AICWF_SDIO_SUPPORT
++    bus_if = vif->rwnx_hw->sdiodev->bus_if;
++#else
++    bus_if = vif->rwnx_hw->usbdev->bus_if;
++#ifdef CONFIG_USB_MSG_IN_EP
++    if (vif->rwnx_hw->usbdev->msg_in_pipe) {
++        complete(&bus_if->msg_busrx_trgg);
++        return;
++    }
++#endif
++#endif
++    complete(&bus_if->busrx_trgg);
++}
++
+ 
+ /*********************************************************************
+  * netdev callbacks
+@@ -1573,6 +1603,7 @@ static int rwnx_close(struct net_device *dev)
+ 		mdelay(35);//make sure firmware take affect
+ 		if (ret) {
+ 			AICWFDBG(LOGERROR, "scanu_cancel fail\n");
++			cancel_delayed_work_sync(&rwnx_vif->disconnect_work);
+ 			return ret;
+ 		}
+     }
+@@ -1622,6 +1653,8 @@ static int rwnx_close(struct net_device *dev)
+         rwnx_hw->roc_elem = NULL;
+     }
+ 
++    cancel_delayed_work_sync(&rwnx_vif->disconnect_work);
++
+     /* Ensure that we won't process disconnect ind */
+     spin_lock_bh(&rwnx_hw->cb_lock);
+ 
+@@ -2045,6 +2078,7 @@ static struct rwnx_vif *rwnx_interface_add(struct rwnx_hw *rwnx_hw,
+     rwnx_hw->avail_idx_map &= ~BIT(vif_idx);
+ 
+ 	spin_lock_init(&vif->conn_state_lock);
++	INIT_DELAYED_WORK(&vif->disconnect_work, rwnx_disconnect_overdue_work);
+ 
+     return vif;
+ 
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c
+index 599f382..0a1ab02 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.c
+@@ -1197,11 +1197,8 @@ static void rwnx_connect_timeout(struct net_device *dev)
+ }
+ 
+ extern u8 dhcped;
+-static inline int rwnx_rx_sm_disconnect_ind(struct rwnx_hw *rwnx_hw,
+-                                            struct rwnx_cmd *cmd,
+-                                            struct ipc_e2a_msg *msg)
++static int rwnx_sm_disconnected(struct rwnx_hw *rwnx_hw, struct sm_disconnect_ind *ind)
+ {
+-    struct sm_disconnect_ind *ind = (struct sm_disconnect_ind *)msg->param;
+     struct rwnx_vif *rwnx_vif = rwnx_hw->vif_table[ind->vif_idx];
+     struct net_device *dev;
+ #ifdef AICWF_RX_REORDER
+@@ -1317,6 +1314,36 @@ static inline int rwnx_rx_sm_disconnect_ind(struct rwnx_hw *rwnx_hw,
+     return 0;
+ }
+ 
++static inline int rwnx_rx_sm_disconnect_ind(struct rwnx_hw *rwnx_hw,
++                                            struct rwnx_cmd *cmd,
++                                            struct ipc_e2a_msg *msg)
++{
++    return rwnx_sm_disconnected(rwnx_hw, (struct sm_disconnect_ind *)msg->param);
++}
++
++/* The firmware can leave out SM_DISCONNECT_IND, for one after a connect it never answered. Left disconnecting, the vif
++ * would ignore every connect and refuse every disconnect until it was closed. Runs in the thread that handles the
++ * firmware's messages. */
++void rwnx_rx_end_overdue_disconnects(struct rwnx_hw *rwnx_hw)
++{
++    struct rwnx_vif *vif;
++    int i;
++
++    for (i = 0; i < ARRAY_SIZE(rwnx_hw->vif_table); i++) {
++        struct sm_disconnect_ind ind = { .reason_code = WLAN_REASON_DEAUTH_LEAVING, .vif_idx = i };
++
++        vif = rwnx_hw->vif_table[i];
++        if (!vif || atomic_read(&vif->drv_conn_state) != (int)RWNX_DRV_STATUS_DISCONNECTING ||
++            time_before(jiffies, vif->disconnect_due))
++            continue;
++        AICWFDBG(LOGERROR, "%s vif %d: no SM_DISCONNECT_IND, ending the disconnect\r\n", __func__, i);
++        /* sta.ap is only valid on these: an AP keeps its station list there. */
++        if (vif->wdev.iftype == NL80211_IFTYPE_STATION || vif->wdev.iftype == NL80211_IFTYPE_P2P_CLIENT)
++            rwnx_sm_disconnected(rwnx_hw, &ind);
++        rwnx_set_conn_state(vif, &vif->drv_conn_state, (int)RWNX_DRV_STATUS_DISCONNECTED);
++    }
++}
++
+ static inline int rwnx_rx_sm_external_auth_required_ind(struct rwnx_hw *rwnx_hw,
+                                                         struct rwnx_cmd *cmd,
+                                                         struct ipc_e2a_msg *msg)
+diff --git a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.h b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.h
+index b5556d1..d516726 100644
+--- a/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.h
++++ b/src/USB/driver_fw/drivers/aic8800/aic8800_fdrv/rwnx_msg_rx.h
+@@ -14,6 +14,7 @@
+ #define _RWNX_MSG_RX_H_
+ 
+ void rwnx_rx_handle_msg(struct rwnx_hw *rwnx_hw, struct ipc_e2a_msg *msg);
++void rwnx_rx_end_overdue_disconnects(struct rwnx_hw *rwnx_hw);
+ void rwnx_rx_handle_print(struct rwnx_hw *rwnx_hw, u8 *msg, u32 len);
+ 
+ #endif /* _RWNX_MSG_RX_H_ */
